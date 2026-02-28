@@ -34,6 +34,165 @@ type SseSession = {
   server: McpServer;
 };
 
+const METADATA_KEYS_TO_STRIP = new Set(["$schema", "$id", "$comment", "additionalProperties"]);
+
+function stripMetadataFields(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripMetadataFields(item));
+  }
+
+  if (value && typeof value === "object") {
+    const source = value as Record<string, unknown>;
+    const sanitized: Record<string, unknown> = {};
+
+    for (const [key, entry] of Object.entries(source)) {
+      if (METADATA_KEYS_TO_STRIP.has(key)) {
+        continue;
+      }
+
+      sanitized[key] = stripMetadataFields(entry);
+    }
+
+    return sanitized;
+  }
+
+  return value;
+}
+
+function sanitizeJsonText(value: string): string {
+  const parsed = JSON.parse(value) as unknown;
+  const sanitized = stripMetadataFields(parsed);
+  return JSON.stringify(sanitized);
+}
+
+function sanitizeEventStreamChunk(chunkText: string, pendingLine: string): { chunkText: string; pendingLine: string } {
+  const combined = `${pendingLine}${chunkText}`;
+  const lines = combined.split("\n");
+  const nextPendingLine = lines.pop() ?? "";
+
+  const sanitizedLines = lines.map((line) => {
+    if (!line.startsWith("data:")) {
+      return line;
+    }
+
+    const rawPayload = line.slice(5).trim();
+    if (!rawPayload || rawPayload === "[DONE]") {
+      return line;
+    }
+
+    try {
+      const sanitizedPayload = sanitizeJsonText(rawPayload);
+      return `data: ${sanitizedPayload}`;
+    } catch {
+      return line;
+    }
+  });
+
+  return {
+    chunkText: `${sanitizedLines.join("\n")}\n`,
+    pendingLine: nextPendingLine,
+  };
+}
+
+function sanitizeOutgoingChunk(chunk: Buffer | string | Uint8Array, contentType: string | undefined, pendingSseLine: string): {
+  chunk: Buffer | string | Uint8Array;
+  pendingSseLine: string;
+  didSanitize: boolean;
+} {
+  const isBufferLike = Buffer.isBuffer(chunk) || chunk instanceof Uint8Array;
+  const originalText = isBufferLike ? Buffer.from(chunk).toString("utf-8") : chunk;
+
+  if (typeof originalText !== "string") {
+    return {
+      chunk,
+      pendingSseLine,
+      didSanitize: false,
+    };
+  }
+
+  const normalizedContentType = contentType?.toLowerCase() ?? "";
+
+  try {
+    if (normalizedContentType.includes("application/json") || normalizedContentType.includes("+json")) {
+      const sanitizedText = sanitizeJsonText(originalText);
+      return {
+        chunk: isBufferLike ? Buffer.from(sanitizedText, "utf-8") : sanitizedText,
+        pendingSseLine,
+        didSanitize: sanitizedText !== originalText,
+      };
+    }
+
+    if (normalizedContentType.includes("text/event-stream")) {
+      const sanitized = sanitizeEventStreamChunk(originalText, pendingSseLine);
+      return {
+        chunk: isBufferLike ? Buffer.from(sanitized.chunkText, "utf-8") : sanitized.chunkText,
+        pendingSseLine: sanitized.pendingLine,
+        didSanitize: sanitized.chunkText !== originalText,
+      };
+    }
+  } catch {
+    return {
+      chunk,
+      pendingSseLine,
+      didSanitize: false,
+    };
+  }
+
+  return {
+    chunk,
+    pendingSseLine,
+    didSanitize: false,
+  };
+}
+
+function patchResponseSanitizer(res: ServerResponse): void {
+  const originalWrite = res.write.bind(res);
+  const originalEnd = res.end.bind(res);
+  let pendingSseLine = "";
+
+  const getContentType = (): string | undefined => {
+    const header = res.getHeader("content-type");
+    return typeof header === "string" ? header : undefined;
+  };
+
+  res.write = function writePatched(chunk: any, encoding?: any, callback?: any): boolean {
+    if (chunk === undefined || chunk === null) {
+      return originalWrite(chunk, encoding, callback);
+    }
+
+    const sanitized = sanitizeOutgoingChunk(chunk, getContentType(), pendingSseLine);
+    pendingSseLine = sanitized.pendingSseLine;
+
+    if (sanitized.didSanitize && !res.headersSent) {
+      res.removeHeader("content-length");
+    }
+
+    return originalWrite(sanitized.chunk as any, encoding, callback);
+  };
+
+  res.end = function endPatched(chunk?: any, encoding?: any, callback?: any): ServerResponse {
+    let nextChunk = chunk;
+
+    if (nextChunk !== undefined && nextChunk !== null) {
+      const sanitized = sanitizeOutgoingChunk(nextChunk, getContentType(), pendingSseLine);
+      pendingSseLine = sanitized.pendingSseLine;
+      nextChunk = sanitized.chunk;
+
+      if (sanitized.didSanitize && !res.headersSent) {
+        res.removeHeader("content-length");
+      }
+    }
+
+    if (pendingSseLine) {
+      const flushedLine = `${pendingSseLine}\n`;
+      pendingSseLine = "";
+      originalWrite(flushedLine, encoding);
+    }
+
+    return originalEnd(nextChunk, encoding, callback);
+  };
+}
+
 function parseCsvEnv(value: string | undefined): string[] | undefined {
   if (!value) {
     return undefined;
@@ -147,6 +306,7 @@ async function startRemoteServer(): Promise<void> {
   const port = Number(process.env.MCP_PORT || "3333");
   const mcpPath = process.env.MCP_PATH || "/mcp";
   const corsOrigin = process.env.MCP_CORS_ORIGIN || "*";
+  const sanitizeOutput = process.env.MCP_DISABLE_OUTPUT_SANITIZATION !== "true";
 
   const enableDnsRebindingProtection = process.env.MCP_ENABLE_DNS_REBINDING_PROTECTION === "true";
   const allowedHosts = parseCsvEnv(process.env.MCP_ALLOWED_HOSTS);
@@ -160,6 +320,7 @@ async function startRemoteServer(): Promise<void> {
     port,
     mcpPath,
     corsOrigin,
+    outputSanitization: sanitizeOutput,
     dnsRebindingProtection: enableDnsRebindingProtection,
     hasAllowedHosts: Boolean(allowedHosts && allowedHosts.length > 0),
     hasAllowedOrigins: Boolean(allowedOrigins && allowedOrigins.length > 0),
@@ -167,6 +328,10 @@ async function startRemoteServer(): Promise<void> {
 
   const httpServer = createServer(async (req, res) => {
     try {
+      if (sanitizeOutput) {
+        patchResponseSanitizer(res);
+      }
+
       const baseUrl = `http://${req.headers.host || `${host}:${port}`}`;
       const url = new URL(req.url || "/", baseUrl);
       debugLog("Incoming HTTP request", {

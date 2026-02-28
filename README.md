@@ -115,6 +115,7 @@ Environment variables for remote mode:
 - `MCP_ENABLE_DNS_REBINDING_PROTECTION` (`true`/`false`, default `false`)
 - `MCP_ALLOWED_HOSTS` (comma-separated host allowlist; used when DNS rebinding protection is enabled)
 - `MCP_ALLOWED_ORIGINS` (comma-separated origin allowlist; used when DNS rebinding protection is enabled)
+- `MCP_DISABLE_OUTPUT_SANITIZATION` (`true` to disable HTTP output sanitization; by default remote mode removes `$schema`, `$id`, `$comment`, and `additionalProperties` from JSON responses)
 - `MCP_DEBUG` (`true` to enable verbose debug logging to stderr)
 
 You can also send Bluesky auth values in request headers for remote mode:
