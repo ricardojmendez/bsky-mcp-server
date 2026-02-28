@@ -1,0 +1,419 @@
+#!/usr/bin/env node
+import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { IncomingMessage } from "node:http";
+import type { ServerResponse } from "node:http";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { debugLog } from "./index.js";
+
+type HeaderBlueskyCredentials = {
+  identifier?: string;
+  password?: string;
+  service?: string;
+};
+
+type ServerModule = {
+  server: McpServer;
+  initializeBlueskyConnection: (overrides?: {
+    identifier?: string;
+    password?: string;
+    service?: string;
+  }) => Promise<boolean>;
+};
+
+type StreamableSession = {
+  transport: StreamableHTTPServerTransport;
+  server: McpServer;
+};
+
+type SseSession = {
+  transport: SSEServerTransport;
+  server: McpServer;
+};
+
+function parseCsvEnv(value: string | undefined): string[] | undefined {
+  if (!value) {
+    return undefined;
+  }
+
+  const items = value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+  return items.length > 0 ? items : undefined;
+}
+
+function addCorsHeaders(res: ServerResponse, origin: string): void {
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, BLUESKY_IDENTIFIER, BLUESKY_APP_PASSWORD, BLUESKY_SERVICE_URL, X-BLUESKY-IDENTIFIER, X-BLUESKY-APP-PASSWORD, X-BLUESKY-SERVICE-URL");
+  res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
+}
+
+function readHeaderValue(headers: Record<string, string | string[] | undefined>, names: string[]): string | undefined {
+  for (const name of names) {
+    const value = headers[name.toLowerCase()];
+    if (Array.isArray(value)) {
+      if (value[0]) {
+        return value[0];
+      }
+      continue;
+    }
+
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+
+  return undefined;
+}
+
+function getBlueskyCredentialsFromHeaders(headers: Record<string, string | string[] | undefined>): HeaderBlueskyCredentials {
+  return {
+    identifier: readHeaderValue(headers, ["bluesky_identifier", "bluesky-identifier", "x-bluesky-identifier"]),
+    password: readHeaderValue(headers, ["bluesky_app_password", "bluesky-app-password", "x-bluesky-app-password"]),
+    service: readHeaderValue(headers, ["bluesky_service_url", "bluesky-service-url", "x-bluesky-service-url"]),
+  };
+}
+
+function credentialPresenceLog(credentials: HeaderBlueskyCredentials): Record<string, boolean> {
+  return {
+    hasHeaderIdentifier: Boolean(credentials.identifier),
+    hasHeaderPassword: Boolean(credentials.password),
+    hasHeaderService: Boolean(credentials.service),
+    hasEnvIdentifier: Boolean(process.env.BLUESKY_IDENTIFIER),
+    hasEnvPassword: Boolean(process.env.BLUESKY_APP_PASSWORD),
+    hasEnvService: Boolean(process.env.BLUESKY_SERVICE_URL),
+  };
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown | undefined> {
+  if (req.method !== "POST" && req.method !== "DELETE") {
+    return undefined;
+  }
+
+  const contentType = req.headers["content-type"];
+  if (!contentType || !contentType.toLowerCase().includes("application/json")) {
+    return undefined;
+  }
+
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+
+  if (chunks.length === 0) {
+    return undefined;
+  }
+
+  const raw = Buffer.concat(chunks).toString("utf-8").trim();
+  if (!raw) {
+    return undefined;
+  }
+
+  return JSON.parse(raw);
+}
+
+function getSessionHeader(req: IncomingMessage): string | undefined {
+  const rawHeader = req.headers["mcp-session-id"];
+  if (Array.isArray(rawHeader)) {
+    return rawHeader[0];
+  }
+
+  if (typeof rawHeader === "string" && rawHeader.trim().length > 0) {
+    return rawHeader.trim();
+  }
+
+  return undefined;
+}
+
+async function createServerModuleWithAuth(credentials: HeaderBlueskyCredentials): Promise<ServerModule | null> {
+  const modulePath = `./index.js?instance=${randomUUID()}`;
+  const serverModule = (await import(modulePath)) as ServerModule;
+  const didInitialize = await serverModule.initializeBlueskyConnection(credentials);
+  if (!didInitialize) {
+    return null;
+  }
+
+  return serverModule;
+}
+
+async function startRemoteServer(): Promise<void> {
+  const host = process.env.MCP_HOST || "127.0.0.1";
+  const port = Number(process.env.MCP_PORT || "3333");
+  const mcpPath = process.env.MCP_PATH || "/mcp";
+  const corsOrigin = process.env.MCP_CORS_ORIGIN || "*";
+
+  const enableDnsRebindingProtection = process.env.MCP_ENABLE_DNS_REBINDING_PROTECTION === "true";
+  const allowedHosts = parseCsvEnv(process.env.MCP_ALLOWED_HOSTS);
+  const allowedOrigins = parseCsvEnv(process.env.MCP_ALLOWED_ORIGINS);
+
+  const streamableSessions = new Map<string, StreamableSession>();
+  const sseSessions = new Map<string, SseSession>();
+
+  debugLog("Starting remote MCP server", {
+    host,
+    port,
+    mcpPath,
+    corsOrigin,
+    dnsRebindingProtection: enableDnsRebindingProtection,
+    hasAllowedHosts: Boolean(allowedHosts && allowedHosts.length > 0),
+    hasAllowedOrigins: Boolean(allowedOrigins && allowedOrigins.length > 0),
+  });
+
+  const httpServer = createServer(async (req, res) => {
+    try {
+      const baseUrl = `http://${req.headers.host || `${host}:${port}`}`;
+      const url = new URL(req.url || "/", baseUrl);
+      debugLog("Incoming HTTP request", {
+        method: req.method,
+        path: url.pathname,
+        host: req.headers.host,
+      });
+
+      if (url.pathname === "/health") {
+        addCorsHeaders(res, corsOrigin);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: "ok", transport: "streamable-http", endpoint: mcpPath }));
+        debugLog("Responded to health request");
+        return;
+      }
+
+      if (url.pathname !== mcpPath && url.pathname !== "/sse" && url.pathname !== "/messages") {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Not found" }));
+        debugLog("Rejected request with unknown path", {
+          path: url.pathname,
+          expectedPath: `${mcpPath} | /sse | /messages`,
+        });
+        return;
+      }
+
+      addCorsHeaders(res, corsOrigin);
+
+      const headerCredentials = getBlueskyCredentialsFromHeaders(req.headers);
+      debugLog("Resolved header credential presence", credentialPresenceLog(headerCredentials));
+
+      if (req.method === "OPTIONS") {
+        res.writeHead(204);
+        res.end();
+        debugLog("Handled OPTIONS preflight request");
+        return;
+      }
+
+      if (url.pathname === mcpPath) {
+        const parsedBody = await readJsonBody(req);
+        const sessionId = getSessionHeader(req);
+
+        if (sessionId) {
+          const session = streamableSessions.get(sessionId);
+          if (!session) {
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                error: {
+                  code: -32000,
+                  message: "Session not found",
+                },
+                id: null,
+              }),
+            );
+            debugLog("Streamable session not found", { sessionId });
+            return;
+          }
+
+          await session.transport.handleRequest(req, res, parsedBody);
+          debugLog("Streamable transport request handled using existing session", {
+            sessionId,
+            method: req.method,
+          });
+          return;
+        }
+
+        const isInit = req.method === "POST" && parsedBody !== undefined && isInitializeRequest(parsedBody);
+        if (!isInit) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              error: {
+                code: -32000,
+                message: "No valid session ID provided",
+              },
+              id: null,
+            }),
+          );
+          debugLog("Rejected /mcp request without session that was not initialize", {
+            method: req.method,
+          });
+          return;
+        }
+
+        const serverModule = await createServerModuleWithAuth(headerCredentials);
+        if (!serverModule) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              error: {
+                code: -32001,
+                message: "Missing or invalid Bluesky credentials. Provide BLUESKY_IDENTIFIER and BLUESKY_APP_PASSWORD via headers or environment.",
+              },
+              id: null,
+            }),
+          );
+          debugLog("Rejected /mcp initialize due to missing/invalid credentials", credentialPresenceLog(headerCredentials));
+          return;
+        }
+
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          enableDnsRebindingProtection,
+          allowedHosts,
+          allowedOrigins,
+          onsessioninitialized: (newSessionId) => {
+            streamableSessions.set(newSessionId, {
+              transport,
+              server: serverModule.server,
+            });
+            debugLog("Created streamable session", { sessionId: newSessionId });
+          },
+          onsessionclosed: (closedSessionId) => {
+            streamableSessions.delete(closedSessionId);
+            void serverModule.server.close();
+            debugLog("Closed streamable session", { sessionId: closedSessionId });
+          },
+        });
+
+        await serverModule.server.connect(transport);
+        await transport.handleRequest(req, res, parsedBody);
+        debugLog("Handled streamable initialize request", {
+          method: req.method,
+        });
+        return;
+      }
+
+      if (url.pathname === "/sse") {
+        if (req.method !== "GET") {
+          res.writeHead(405, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Method not allowed" }));
+          return;
+        }
+
+        const serverModule = await createServerModuleWithAuth(headerCredentials);
+        if (!serverModule) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Missing or invalid Bluesky credentials" }));
+          debugLog("Rejected /sse request due to missing/invalid credentials", credentialPresenceLog(headerCredentials));
+          return;
+        }
+
+        const transport = new SSEServerTransport("/messages", res, {
+          enableDnsRebindingProtection,
+          allowedHosts,
+          allowedOrigins,
+        });
+
+        const sessionId = transport.sessionId;
+        sseSessions.set(sessionId, {
+          transport,
+          server: serverModule.server,
+        });
+
+        transport.onclose = () => {
+          sseSessions.delete(sessionId);
+          void serverModule.server.close();
+          debugLog("Closed SSE session", { sessionId });
+        };
+
+        await serverModule.server.connect(transport);
+        debugLog("Established SSE session", { sessionId });
+        return;
+      }
+
+      if (url.pathname === "/messages") {
+        if (req.method !== "POST") {
+          res.writeHead(405, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Method not allowed" }));
+          return;
+        }
+
+        const sessionId = url.searchParams.get("sessionId") || "";
+        const sseSession = sseSessions.get(sessionId);
+        if (!sseSession) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Session not found" }));
+          debugLog("Rejected /messages request: SSE session not found", { sessionId });
+          return;
+        }
+
+        const parsedBody = await readJsonBody(req);
+        await sseSession.transport.handlePostMessage(req, res, parsedBody);
+        debugLog("Handled SSE /messages request", { sessionId });
+        return;
+      }
+    } catch (error) {
+      console.error("Failed to handle HTTP MCP request:", error);
+      debugLog("HTTP MCP request handler threw exception", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            error: {
+              code: -32603,
+              message: "Internal server error",
+            },
+            id: null,
+          }),
+        );
+      }
+    }
+  });
+
+  httpServer.listen(port, host, () => {
+    console.error(`Bluesky MCP Server running on streamable HTTP at http://${host}:${port}${mcpPath}`);
+    console.error(`Health endpoint: http://${host}:${port}/health`);
+    console.error(`Legacy SSE endpoint: http://${host}:${port}/sse (POST messages to /messages?sessionId=...)`);
+    debugLog("Remote HTTP server is listening", {
+      endpoint: `http://${host}:${port}${mcpPath}`,
+      health: `http://${host}:${port}/health`,
+      sse: `http://${host}:${port}/sse`,
+    });
+  });
+
+  const shutdown = async () => {
+    console.error("Shutting down remote MCP server...");
+    debugLog("Shutdown signal received for remote MCP server");
+
+    for (const [sessionId, session] of streamableSessions.entries()) {
+      await session.transport.close();
+      await session.server.close();
+      streamableSessions.delete(sessionId);
+    }
+
+    for (const [sessionId, session] of sseSessions.entries()) {
+      await session.transport.close();
+      await session.server.close();
+      sseSessions.delete(sessionId);
+    }
+
+    httpServer.close();
+    process.exit(0);
+  };
+
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+}
+
+void startRemoteServer().catch((error) => {
+  console.error("Failed to start remote MCP server:", error);
+  process.exit(1);
+});
