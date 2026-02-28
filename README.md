@@ -57,10 +57,10 @@ First clone this repo, then install dependencies and build the server:
 
 ```bash
 # Install dependencies
-pnpm install
+bun install
 
 # Build the project
-pnpm run build
+bun run build
 ```
 
 ### Testing with MCP Inspector
@@ -68,7 +68,7 @@ pnpm run build
 You can test the bluesky tools directly without connecting to an LLM via the amazing [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector). First make sure you have built the server and then run:
 
 ```bash
-npx @modelcontextprotocol/inspector node build/src/index.js
+npx @modelcontextprotocol/inspector bun build/src/index.js
 ```
 
 Navigate to the local URL provided in your terminal, and then set your BLUESKY_IDENTIFIER, BLUESKY_APP_PASSWORD, and BLUESKY_SERVICE_URL environment variables from the panel on the left. Try the get-timeline tool to see the most recent posts from your home timeline. 
@@ -81,8 +81,8 @@ Follow the steps to set up MCP with your client of choice. For example, to set u
 {
     "mcpServers": {
       "bluesky": {
-        "command": "node",
-        "args": ["/path/to/bsky-mcp-server/build/src/index.js"],
+        "command": "/Users/your-username/.bun/bin/bun",
+        "args": ["/absolute/path/to/bsky-mcp-server/build/src/index.js"],
         "env": {
             "BLUESKY_IDENTIFIER": "your-bluesky-handle",
             "BLUESKY_APP_PASSWORD": "your-app-password",
@@ -92,6 +92,8 @@ Follow the steps to set up MCP with your client of choice. For example, to set u
     }
   }
 ```
+
+**Important:** Use the absolute path to your Bun binary (typically `~/.bun/bin/bun` on macOS/Linux) and the absolute path to `build/src/index.js`. Do **not** run `src/index.ts` directly—always build first with `bun run build`.
 
 For more details about running MCP servers in Claude for desktop, see https://modelcontextprotocol.io/quickstart/user
 

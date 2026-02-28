@@ -1,8 +1,8 @@
 {
     "mcpServers": {
       "bluesky": {
-        "command": "node",
-        "args": ["/path/to/bsky-mcp-server/build/src/index.js"],
+        "command": "/Users/your-username/.bun/bin/bun",
+        "args": ["/absolute/path/to/bsky-mcp-server/src/index.ts"],
         "env": {
             "BLUESKY_IDENTIFIER": "your-bsky-handle",
             "BLUESKY_APP_PASSWORD": "your-app-password",
