@@ -36,6 +36,30 @@ Here's the current list of tools provided:
 - **create-post**: publish a post 
 - **follow-user**: follow a specific user
 
+## Pagination (Explicit + Automatic)
+
+Paginated tools now expose explicit pagination controls in the MCP schema:
+
+- `cursor` (optional): start from a specific Bluesky page cursor
+- `maxPages` (optional): maximum pages to fetch in a single call (set `1` for strict page-by-page traversal)
+
+Each paginated tool response also includes a `Pagination` block with:
+
+- `Requested Cursor`
+- `Next Cursor`
+- `Has More`
+
+For LLM clients (including Claude), prefer deterministic paging by setting `maxPages: 1` and repeatedly passing `cursor: <previous Next Cursor>`.
+
+This works in both stdio and remote MCP modes because they use the same tool definitions from the same server code.
+
+Example flow for page-by-page traversal with an MCP client:
+
+1. Call `get-user-posts` with `count`, `type`, and `maxPages: 1` (no cursor on first call).
+2. Read `Next Cursor` from the response.
+3. Call `get-user-posts` again with `cursor: <Next Cursor>` and `maxPages: 1`.
+4. Repeat while `Has More` is `true`.
+
 Tips:
 - You can ask for post from search, timelines, lists, feeds, or profiles by time range. For example: Summarize posts from my timeline for the last three days" or "Find me the most interesting article people have been talking about this week"
 - Get weird: "What the funniest/most unhinged/weirdest/goofiest post you've seen on my timeline in the last 24 hours?"

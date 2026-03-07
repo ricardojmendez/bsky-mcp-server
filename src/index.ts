@@ -184,6 +184,11 @@ export function mcpSuccessResponse(text: string): McpSuccessResponse {
   };
 }
 
+function formatPaginationInfo(requestedCursor: string | undefined, nextCursor: string | undefined): string {
+  const hasMore = Boolean(nextCursor);
+  return `Pagination:\nRequested Cursor: ${requestedCursor || 'none'}\nNext Cursor: ${nextCursor || 'none'}\nHas More: ${hasMore ? 'true' : 'false'}`;
+}
+
 server.tool(
   'get-my-handle-and-did',
   'Return the handle and did of the currently authenticated user for this blusesky session. Useful for when someone asks information about themselves using "me" or "my" on bluesky.',
@@ -199,12 +204,14 @@ server.tool(
 
 server.tool(
   "get-timeline-posts",
-  "Fetch your home timeline from Bluesky, which includes posts from all of the people you follow in reverse chronological order. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
+  "Fetch your home timeline from Bluesky, which includes posts from all of the people you follow in reverse chronological order. Supports explicit cursor pagination and automatic multi-page fetching.",
   {
-    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. The tool auto-paginates internally until this target (or limits) are reached."),
-    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back. Pagination across Bluesky pages is internal.")
+    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back."),
+    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back."),
+    cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
+    maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining.")
   },
-  async ({ count, type }) => {
+  async ({ count, type, cursor: paginationCursor, maxPages }) => {
     try {
       if (!agent) {
         return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
@@ -213,15 +220,16 @@ server.tool(
       const MAX_TOTAL_POSTS = 500; // Safety limit to prevent excessive API calls
       
       let allPosts: any[] = [];
-      let nextCursor: string | undefined = undefined;
+      let nextCursor: string | undefined = paginationCursor;
       let shouldContinueFetching = true;
+      let pagesFetched = 0;
       
       // Set up time-based or count-based fetching
       const useHoursLimit = type === "hours";
       const targetHours = count;
       const targetDate = new Date(Date.now() - targetHours * 60 * 60 * 1000);
       
-      while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS) {
+      while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS && pagesFetched < maxPages) {
         // Calculate how many posts to fetch in this batch
         const batchLimit = 100;
         
@@ -252,6 +260,7 @@ server.tool(
         
         // Update cursor for the next batch
         nextCursor = cursor;
+        pagesFetched++;
         
         // Check if we should continue fetching based on the mode
         if (useHoursLimit) {
@@ -287,7 +296,8 @@ server.tool(
       // Format the posts
       const timelineData = preprocessPosts(finalPosts);
 
-      const summaryText = `${formatSummaryText(finalPosts.length, "timeline")}${hasMoreAvailable ? "\n\nMore timeline posts are available. Pagination is handled internally; call this tool again with a larger count or broader time window to fetch older pages." : ""}`;
+      const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
+      const summaryText = `${formatSummaryText(finalPosts.length, "timeline")}${hasMoreAvailable ? "\n\nMore timeline posts are available." : ""}\n\n${paginationText}`;
       
       return mcpSuccessResponse(`${summaryText}\n\n${timelineData}`);
       
@@ -299,9 +309,9 @@ server.tool(
 
 server.tool(
   "get-notifications",
-  "Fetch your notifications from Bluesky, optionally filtered by type (reply, mention, like, repost, follow, quote). Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
+  "Fetch your notifications from Bluesky, optionally filtered by type (reply, mention, like, repost, follow, quote). Supports explicit cursor pagination and automatic multi-page fetching.",
   {
-    limit: z.number().min(1).max(500).default(50).describe("Number of notifications to fetch (1-500). The tool auto-paginates internally until this target (or limits) are reached."),
+    limit: z.number().min(1).max(500).default(50).describe("Number of notifications to fetch (1-500)."),
     reasons: z.array(z.enum([
       "like",
       "repost",
@@ -310,9 +320,11 @@ server.tool(
       "reply",
       "quote",
       "starterpack-joined"
-    ])).optional().describe("Filter by notification types (e.g., ['reply', 'mention']). If not provided, returns all types.")
+    ])).optional().describe("Filter by notification types (e.g., ['reply', 'mention']). If not provided, returns all types."),
+    cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
+    maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining.")
   },
-  async ({ limit, reasons }) => {
+  async ({ limit, reasons, cursor: paginationCursor, maxPages }) => {
     if (!agent) {
       return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
     }
@@ -320,10 +332,11 @@ server.tool(
     try {
       const MAX_NOTIFICATIONS = 500; // Safety limit
       let allNotifications: any[] = [];
-      let nextCursor: string | undefined = undefined;
+      let nextCursor: string | undefined = paginationCursor;
       let shouldContinueFetching = true;
+      let pagesFetched = 0;
 
-      while (shouldContinueFetching && allNotifications.length < MAX_NOTIFICATIONS) {
+      while (shouldContinueFetching && allNotifications.length < MAX_NOTIFICATIONS && pagesFetched < maxPages) {
         const batchLimit = Math.min(100, limit - allNotifications.length);
 
         const response = await agent.app.bsky.notification.listNotifications({
@@ -339,6 +352,7 @@ server.tool(
         const { notifications, cursor } = response.data;
         allNotifications = allNotifications.concat(notifications);
         nextCursor = cursor;
+        pagesFetched++;
 
         // Stop if we have enough or no more results
         shouldContinueFetching = allNotifications.length < limit && !!cursor;
@@ -346,14 +360,15 @@ server.tool(
 
       // Limit to requested count
       const finalNotifications = allNotifications.slice(0, limit);
+      const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
 
       if (finalNotifications.length === 0) {
         const filterDesc = reasons ? ` with filter: ${reasons.join(', ')}` : '';
-        return mcpSuccessResponse(`No notifications found${filterDesc}.`);
+        return mcpSuccessResponse(`No notifications found${filterDesc}.\n\n${paginationText}`);
       }
 
       // Format notifications output
-      let output = `Retrieved ${finalNotifications.length} notification(s).${nextCursor ? ' More notifications are available. Pagination is handled internally; call this tool again with a larger limit to fetch older pages.' : ''}\n\n`;
+      let output = `Retrieved ${finalNotifications.length} notification(s).${nextCursor ? ' More notifications are available.' : ''}\n\n${paginationText}\n\n`;
 
       for (const notif of finalNotifications) {
         const displayName = notif.author.displayName || notif.author.handle;
@@ -723,11 +738,13 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
 
 server.tool(
   "get-liked-posts",
-  "Get a list of posts that the authenticated user has liked. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
+  "Get a list of posts that the authenticated user has liked. Supports explicit cursor pagination and automatic multi-page fetching.",
   {
-    limit: z.number().min(1).max(100).default(50).describe("Maximum number of liked posts to fetch (1-100). The tool auto-paginates internally until this target (or limits) are reached."),
+    limit: z.number().min(1).max(100).default(50).describe("Maximum number of liked posts to fetch (1-100)."),
+    cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
+    maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining."),
   },
-  async ({ limit }) => {
+  async ({ limit, cursor: paginationCursor, maxPages }) => {
     if (!agent) {
       return mcpErrorResponse("Not logged in. Please check your environment variables.");
     }
@@ -746,11 +763,12 @@ server.tool(
       const MAX_BATCH_SIZE = 100; // Maximum number of likes per API call
       const MAX_BATCHES = 5;      // Maximum number of API calls to make (100 x 5 = 500)
       let allLikes: any[] = [];
-      let nextCursor: string | undefined = undefined;
+      let nextCursor: string | undefined = paginationCursor;
       let batchCount = 0;
+      const effectiveMaxPages = Math.min(MAX_BATCHES, maxPages);
       
       // Loop to fetch likes with pagination
-      while (batchCount < MAX_BATCHES && allLikes.length < limit) {
+      while (batchCount < effectiveMaxPages && allLikes.length < limit) {
         // Calculate how many likes to fetch in this batch
         const batchLimit = Math.min(MAX_BATCH_SIZE, limit - allLikes.length);
         
@@ -785,15 +803,16 @@ server.tool(
       }
       
       if (allLikes.length === 0) {
-        return mcpSuccessResponse(`You haven't liked any posts.`);
+        return mcpSuccessResponse(`You haven't liked any posts.\n\n${formatPaginationInfo(paginationCursor, nextCursor)}`);
       }
       
       // Format the likes list using preprocessPosts
       const formattedLikes = preprocessPosts(allLikes);
       const hasMoreAvailable = Boolean(nextCursor);
+      const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
       
       // Create a summary
-      const summaryText = `${formatSummaryText(allLikes.length, "liked posts")}${hasMoreAvailable ? "\n\nMore liked posts are available. Pagination is handled internally; call this tool again with a larger limit to fetch older pages." : ""}`;
+      const summaryText = `${formatSummaryText(allLikes.length, "liked posts")}${hasMoreAvailable ? "\n\nMore liked posts are available." : ""}\n\n${paginationText}`;
       
       return mcpSuccessResponse(`${summaryText}\n\n${formattedLikes}`);
       
@@ -1058,13 +1077,15 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
 
 server.tool(
   "get-feed-posts",
-  "Fetch posts from a specified feed. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
+  "Fetch posts from a specified feed. Supports explicit cursor pagination and automatic multi-page fetching.",
   {
     feed: z.string().describe("The URI of the feed to fetch posts from (e.g., at://did:plc:abcdef/app.bsky.feed.generator/whats-hot)"),
-    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. The tool auto-paginates internally until this target (or limits) are reached."),
-    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back. Pagination across Bluesky pages is internal.")
+    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back."),
+    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back."),
+    cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
+    maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining.")
   },
-  async ({ feed, count, type }) => {
+  async ({ feed, count, type, cursor: paginationCursor, maxPages }) => {
     if (!agent) {
       return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
     }
@@ -1081,15 +1102,16 @@ server.tool(
       const MAX_TOTAL_POSTS = 500; // Safety limit to prevent excessive API calls
       
       let allPosts: any[] = [];
-      let nextCursor: string | undefined = undefined;
+      let nextCursor: string | undefined = paginationCursor;
       let shouldContinueFetching = true;
+      let pagesFetched = 0;
       
       // Set up time-based or count-based fetching
       const useHoursLimit = type === "hours";
       const targetHours = count;
       const targetDate = new Date(Date.now() - targetHours * 60 * 60 * 1000);
       
-      while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS) {
+      while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS && pagesFetched < maxPages) {
         // Calculate how many posts to fetch in this batch
         const batchLimit = 100;
         
@@ -1121,6 +1143,7 @@ server.tool(
         
         // Update cursor for the next batch
         nextCursor = cursor;
+        pagesFetched++;
         
         // Check if we should continue fetching based on the mode
         if (useHoursLimit) {
@@ -1148,6 +1171,7 @@ server.tool(
         ? allPosts.slice(0, count)
         : allPosts;
       const hasMoreAvailable = Boolean(nextCursor);
+      const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
 
       // If no posts were found after filtering
       if (finalPosts.length === 0) {
@@ -1158,7 +1182,7 @@ server.tool(
       const formattedPosts = preprocessPosts(finalPosts);
 
       // Add summary information
-      const summaryText = `${formatSummaryText(finalPosts.length, "feed")}${hasMoreAvailable ? "\n\nMore feed posts are available. Pagination is handled internally; call this tool again with a larger count or broader time window to fetch older pages." : ""}`;
+      const summaryText = `${formatSummaryText(finalPosts.length, "feed")}${hasMoreAvailable ? "\n\nMore feed posts are available." : ""}\n\n${paginationText}`;
 
       return mcpSuccessResponse(`${summaryText}\n\n${formattedPosts}`);
     } catch (error) {
@@ -1169,13 +1193,15 @@ server.tool(
 
 server.tool(
   "get-list-posts",
-  "Fetch posts from users in a specified list. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
+  "Fetch posts from users in a specified list. Supports explicit cursor pagination and automatic multi-page fetching.",
   {
     list: z.string().describe("The URI of the list (e.g., at://did:plc:abcdef/app.bsky.graph.list/listname)"),
-    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. The tool auto-paginates internally until this target (or limits) are reached."),
-    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back. Pagination across Bluesky pages is internal.")
+    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back."),
+    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back."),
+    cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
+    maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining.")
   },
-  async ({ list, count, type }) => {
+  async ({ list, count, type, cursor: paginationCursor, maxPages }) => {
     if (!agent) {
       return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
     }
@@ -1192,15 +1218,16 @@ server.tool(
       const MAX_TOTAL_POSTS = 500; // Safety limit to prevent excessive API calls
       
       let allPosts: any[] = [];
-      let nextCursor: string | undefined = undefined;
+      let nextCursor: string | undefined = paginationCursor;
       let shouldContinueFetching = true;
+      let pagesFetched = 0;
       
       // Set up time-based or count-based fetching
       const useHoursLimit = type === "hours";
       const targetHours = count;
       const targetDate = new Date(Date.now() - targetHours * 60 * 60 * 1000);
       
-      while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS) {
+      while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS && pagesFetched < maxPages) {
         // Calculate how many posts to fetch in this batch
         const batchLimit = 100;
         
@@ -1232,6 +1259,7 @@ server.tool(
         
         // Update cursor for the next batch
         nextCursor = cursor;
+        pagesFetched++;
         
         // Check if we should continue fetching based on the mode
         if (useHoursLimit) {
@@ -1259,6 +1287,7 @@ server.tool(
         ? allPosts.slice(0, count)
         : allPosts;
       const hasMoreAvailable = Boolean(nextCursor);
+      const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
 
       // If no posts were found after filtering
       if (finalPosts.length === 0) {
@@ -1269,7 +1298,7 @@ server.tool(
       const formattedPosts = preprocessPosts(finalPosts);
 
       // Add summary information
-      const summaryText = `${formatSummaryText(finalPosts.length, "list")}${hasMoreAvailable ? "\n\nMore list posts are available. Pagination is handled internally; call this tool again with a larger count or broader time window to fetch older pages." : ""}`;
+      const summaryText = `${formatSummaryText(finalPosts.length, "list")}${hasMoreAvailable ? "\n\nMore list posts are available." : ""}\n\n${paginationText}`;
 
       return mcpSuccessResponse(`${summaryText}\n\n${formattedPosts}`);
     } catch (error) {
@@ -1280,11 +1309,13 @@ server.tool(
 
 server.tool(
   "get-user-posts",
-  "Fetch posts from a specific user. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
+  "Fetch posts from a specific user. Supports explicit cursor pagination and automatic multi-page fetching.",
   {
     user: z.string().describe("The handle or DID of the user (e.g., alice.bsky.social)"),
-    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. The tool auto-paginates internally until this target (or limits) are reached."),
-    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back. Pagination across Bluesky pages is internal."),
+    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back."),
+    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back."),
+    cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
+    maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining."),
     filter: z.enum([
       "posts_with_replies",
       "posts_no_replies",
@@ -1293,7 +1324,7 @@ server.tool(
       "posts_with_video"
     ]).default("posts_with_replies").describe("Filter posts by type. Default includes replies. Options: posts_with_replies (all posts including replies), posts_no_replies (exclude replies), posts_and_author_threads (posts and self-reply threads), posts_with_media (only posts with media), posts_with_video (only posts with video)")
   },
-  async ({ user, count, type, filter }) => {
+  async ({ user, count, type, cursor: paginationCursor, maxPages, filter }) => {
     if (!agent) {
       return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
     }
@@ -1311,15 +1342,16 @@ server.tool(
         const MAX_TOTAL_POSTS = 500; // Safety limit to prevent excessive API calls
         
         let allPosts: any[] = [];
-        let nextCursor: string | undefined = undefined;
+        let nextCursor: string | undefined = paginationCursor;
         let shouldContinueFetching = true;
+        let pagesFetched = 0;
         
         // Set up time-based or count-based fetching
         const useHoursLimit = type === "hours";
         const targetHours = count;
         const targetDate = new Date(Date.now() - targetHours * 60 * 60 * 1000);
         
-        while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS) {
+        while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS && pagesFetched < maxPages) {
           // Calculate how many posts to fetch in this batch
           const batchLimit = 100;
           
@@ -1352,6 +1384,7 @@ server.tool(
           
           // Update cursor for the next batch
           nextCursor = cursor;
+          pagesFetched++;
           
           // Check if we should continue fetching based on the mode
           if (useHoursLimit) {
@@ -1380,6 +1413,7 @@ server.tool(
           : allPosts;
 
         const hasMoreAvailable = Boolean(nextCursor);
+        const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
 
         // If no posts were found after filtering
         if (finalPosts.length === 0) {
@@ -1390,7 +1424,7 @@ server.tool(
         const formattedPosts = preprocessPosts(finalPosts);
 
         // Add summary information
-        const summaryText = `${formatSummaryText(finalPosts.length, "user")}${hasMoreAvailable ? "\n\nMore posts are available. Pagination is handled internally; call this tool again with a larger count or broader time window to fetch older pages." : ""}`;
+        const summaryText = `${formatSummaryText(finalPosts.length, "user")}${hasMoreAvailable ? "\n\nMore posts are available." : ""}\n\n${paginationText}`;
 
         return mcpSuccessResponse(`${summaryText}\n\n${formattedPosts}`);
       } catch (profileError) {
@@ -1404,12 +1438,14 @@ server.tool(
 
 server.tool(
   "get-follows",
-  "Get a list of users that a person follows. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
+  "Get a list of users that a person follows. Supports explicit cursor pagination and automatic multi-page fetching.",
   {
     user: z.string().describe("The handle or DID of the user (e.g., alice.bsky.social)"),
-    limit: z.number().min(1).max(500).default(500).describe("Maximum number of follows to fetch (1-500). The tool auto-paginates internally until this target (or limits) are reached."),
+    limit: z.number().min(1).max(500).default(500).describe("Maximum number of follows to fetch (1-500)."),
+    cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
+    maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining."),
   },
-  async ({ user, limit }) => {
+  async ({ user, limit, cursor: paginationCursor, maxPages }) => {
     if (!agent) {
       return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
     }
@@ -1431,11 +1467,12 @@ server.tool(
         const MAX_BATCH_SIZE = 100; // Maximum number of follows per API call
         const MAX_BATCHES = 5;      // Maximum number of API calls to make (100 x 5 = 500)
         let allFollows: any[] = [];
-        let nextCursor: string | undefined = undefined;
+        let nextCursor: string | undefined = paginationCursor;
         let batchCount = 0;
+        const effectiveMaxPages = Math.min(MAX_BATCHES, maxPages);
         
         // Loop to fetch follows with pagination
-        while (batchCount < MAX_BATCHES && allFollows.length < limit) {
+        while (batchCount < effectiveMaxPages && allFollows.length < limit) {
           // Calculate how many follows to fetch in this batch
           const batchLimit = Math.min(MAX_BATCH_SIZE, limit - allFollows.length);
           
@@ -1488,7 +1525,7 @@ ${follow.indexedAt ? `Following since: ${new Date(follow.indexedAt).toLocaleStri
         }).join("\n\n");
         
         // Create a summary
-        const summaryText = `Retrieved ${allFollows.length} users that @${user} follows.${nextCursor ? ' More results are available. Pagination is handled internally; call this tool again with a larger limit to fetch additional pages.' : ''}`;
+        const summaryText = `Retrieved ${allFollows.length} users that @${user} follows.${nextCursor ? ' More results are available.' : ''}\n\n${formatPaginationInfo(paginationCursor, nextCursor)}`;
         
         return mcpSuccessResponse(`${summaryText}\n\n${formattedFollows}`);
         
@@ -1503,12 +1540,14 @@ ${follow.indexedAt ? `Following since: ${new Date(follow.indexedAt).toLocaleStri
 
 server.tool(
   "get-followers",
-  "Get a list of users that follow a person. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
+  "Get a list of users that follow a person. Supports explicit cursor pagination and automatic multi-page fetching.",
   {
     user: z.string().describe("The handle or DID of the user (e.g., alice.bsky.social)"),
-    limit: z.number().min(1).max(500).default(500).describe("Maximum number of followers to fetch (1-500). The tool auto-paginates internally until this target (or limits) are reached."),
+    limit: z.number().min(1).max(500).default(500).describe("Maximum number of followers to fetch (1-500)."),
+    cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
+    maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining."),
   },
-  async ({ user, limit }) => {
+  async ({ user, limit, cursor: paginationCursor, maxPages }) => {
     if (!agent) {
       return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
     }
@@ -1530,11 +1569,12 @@ server.tool(
         const MAX_BATCH_SIZE = 100; // Maximum number of followers per API call
         const MAX_BATCHES = 5;      // Maximum number of API calls to make (100 x 5 = 500)
         let allFollowers: any[] = [];
-        let nextCursor: string | undefined = undefined;
+        let nextCursor: string | undefined = paginationCursor;
         let batchCount = 0;
+        const effectiveMaxPages = Math.min(MAX_BATCHES, maxPages);
         
         // Loop to fetch followers with pagination
-        while (batchCount < MAX_BATCHES && allFollowers.length < limit) {
+        while (batchCount < effectiveMaxPages && allFollowers.length < limit) {
           // Calculate how many followers to fetch in this batch
           const batchLimit = Math.min(MAX_BATCH_SIZE, limit - allFollowers.length);
           
@@ -1587,7 +1627,7 @@ ${follower.indexedAt ? `Following since: ${new Date(follower.indexedAt).toLocale
         }).join("\n\n");
         
         // Create a summary
-        const summaryText = `Retrieved ${allFollowers.length} followers of @${user}.${nextCursor ? ' More results are available. Pagination is handled internally; call this tool again with a larger limit to fetch additional pages.' : ''}`;
+        const summaryText = `Retrieved ${allFollowers.length} followers of @${user}.${nextCursor ? ' More results are available.' : ''}\n\n${formatPaginationInfo(paginationCursor, nextCursor)}`;
         
         return mcpSuccessResponse(`${summaryText}\n\n${formattedFollowers}`);
         
@@ -1602,12 +1642,13 @@ ${follower.indexedAt ? `Following since: ${new Date(follower.indexedAt).toLocale
 
 server.tool(
   "get-post-likes",
-  "Get information about users who have liked a specific post. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
+  "Get information about users who have liked a specific post. Supports explicit cursor pagination.",
   {
     uri: z.string().describe("The URI of the post to get likes for (e.g., at://did:plc:abcdef/app.bsky.feed.post/123)"),
-    limit: z.number().min(1).max(100).default(100).describe("Maximum number of likes to fetch (1-100). The tool auto-paginates internally until this target (or limits) are reached."),
+    limit: z.number().min(1).max(100).default(100).describe("Maximum number of likes to fetch per call (1-100)."),
+    cursor: z.string().optional().describe("Optional pagination cursor to fetch a specific likes page. For page N+1, pass the prior response's 'Next Cursor'."),
   },
-  async ({ uri, limit }) => {
+  async ({ uri, limit, cursor: paginationCursor }) => {
     if (!agent) {
       return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
     }
@@ -1631,7 +1672,8 @@ server.tool(
       const likesResponse = await currentAgent.app.bsky.feed.getLikes({
         uri,
         cid,
-        limit
+        limit,
+        cursor: paginationCursor
       });
       
       if (!likesResponse.success) {
@@ -1641,7 +1683,7 @@ server.tool(
       const { likes } = likesResponse.data;
       
       if (!likes || likes.length === 0) {
-        return mcpSuccessResponse("No likes found for this post.");
+        return mcpSuccessResponse(`No likes found for this post.\n\n${formatPaginationInfo(paginationCursor, likesResponse.data.cursor)}`);
       }
       
       // Format the likes list
@@ -1660,7 +1702,7 @@ ${like.indexedAt ? `Liked at: ${new Date(like.indexedAt).toLocaleString()}` : ''
       }).join("\n\n");
       
       // Create a summary
-      const summaryText = `Retrieved ${likes.length} likes for the post.${likesResponse.data.cursor ? ' More likes are available. Pagination is handled internally; call this tool again with a larger limit to fetch additional pages.' : ''}`;
+      const summaryText = `Retrieved ${likes.length} likes for the post.${likesResponse.data.cursor ? ' More likes are available.' : ''}\n\n${formatPaginationInfo(paginationCursor, likesResponse.data.cursor)}`;
       
       return mcpSuccessResponse(`${summaryText}\n\n${formattedLikes}`);
       
