@@ -199,10 +199,10 @@ server.tool(
 
 server.tool(
   "get-timeline-posts",
-  "Fetch your home timeline from Bluesky, which includes posts from all of the people you follow in reverse chronological order",
+  "Fetch your home timeline from Bluesky, which includes posts from all of the people you follow in reverse chronological order. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
   {
-    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back"),
-    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back")
+    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. The tool auto-paginates internally until this target (or limits) are reached."),
+    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back. Pagination across Bluesky pages is internal.")
   },
   async ({ count, type }) => {
     try {
@@ -278,6 +278,7 @@ server.tool(
       const finalPosts = !useHoursLimit
         ? allPosts.slice(0, count)
         : allPosts;
+      const hasMoreAvailable = Boolean(nextCursor);
       
       if (finalPosts.length === 0) {
         return mcpSuccessResponse("Your timeline is empty.");
@@ -286,7 +287,7 @@ server.tool(
       // Format the posts
       const timelineData = preprocessPosts(finalPosts);
 
-      const summaryText = formatSummaryText(finalPosts.length, "timeline");
+      const summaryText = `${formatSummaryText(finalPosts.length, "timeline")}${hasMoreAvailable ? "\n\nMore timeline posts are available. Pagination is handled internally; call this tool again with a larger count or broader time window to fetch older pages." : ""}`;
       
       return mcpSuccessResponse(`${summaryText}\n\n${timelineData}`);
       
@@ -298,9 +299,9 @@ server.tool(
 
 server.tool(
   "get-notifications",
-  "Fetch your notifications from Bluesky, optionally filtered by type (reply, mention, like, repost, follow, quote)",
+  "Fetch your notifications from Bluesky, optionally filtered by type (reply, mention, like, repost, follow, quote). Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
   {
-    limit: z.number().min(1).max(500).default(50).describe("Number of notifications to fetch (1-500)"),
+    limit: z.number().min(1).max(500).default(50).describe("Number of notifications to fetch (1-500). The tool auto-paginates internally until this target (or limits) are reached."),
     reasons: z.array(z.enum([
       "like",
       "repost",
@@ -352,7 +353,7 @@ server.tool(
       }
 
       // Format notifications output
-      let output = `Retrieved ${finalNotifications.length} notification(s):\n\n`;
+      let output = `Retrieved ${finalNotifications.length} notification(s).${nextCursor ? ' More notifications are available. Pagination is handled internally; call this tool again with a larger limit to fetch older pages.' : ''}\n\n`;
 
       for (const notif of finalNotifications) {
         const displayName = notif.author.displayName || notif.author.handle;
@@ -722,9 +723,9 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
 
 server.tool(
   "get-liked-posts",
-  "Get a list of posts that the authenticated user has liked",
+  "Get a list of posts that the authenticated user has liked. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
   {
-    limit: z.number().min(1).max(100).default(50).describe("Maximum number of liked posts to fetch (1-100)"),
+    limit: z.number().min(1).max(100).default(50).describe("Maximum number of liked posts to fetch (1-100). The tool auto-paginates internally until this target (or limits) are reached."),
   },
   async ({ limit }) => {
     if (!agent) {
@@ -789,9 +790,10 @@ server.tool(
       
       // Format the likes list using preprocessPosts
       const formattedLikes = preprocessPosts(allLikes);
+      const hasMoreAvailable = Boolean(nextCursor);
       
       // Create a summary
-      const summaryText = formatSummaryText(allLikes.length, "liked posts");
+      const summaryText = `${formatSummaryText(allLikes.length, "liked posts")}${hasMoreAvailable ? "\n\nMore liked posts are available. Pagination is handled internally; call this tool again with a larger limit to fetch older pages." : ""}`;
       
       return mcpSuccessResponse(`${summaryText}\n\n${formattedLikes}`);
       
@@ -1056,11 +1058,11 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
 
 server.tool(
   "get-feed-posts",
-  "Fetch posts from a specified feed",
+  "Fetch posts from a specified feed. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
   {
     feed: z.string().describe("The URI of the feed to fetch posts from (e.g., at://did:plc:abcdef/app.bsky.feed.generator/whats-hot)"),
-    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back"),
-    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back")
+    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. The tool auto-paginates internally until this target (or limits) are reached."),
+    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back. Pagination across Bluesky pages is internal.")
   },
   async ({ feed, count, type }) => {
     if (!agent) {
@@ -1145,6 +1147,7 @@ server.tool(
       const finalPosts = !useHoursLimit
         ? allPosts.slice(0, count)
         : allPosts;
+      const hasMoreAvailable = Boolean(nextCursor);
 
       // If no posts were found after filtering
       if (finalPosts.length === 0) {
@@ -1155,7 +1158,7 @@ server.tool(
       const formattedPosts = preprocessPosts(finalPosts);
 
       // Add summary information
-      const summaryText = formatSummaryText(finalPosts.length, "feed");
+      const summaryText = `${formatSummaryText(finalPosts.length, "feed")}${hasMoreAvailable ? "\n\nMore feed posts are available. Pagination is handled internally; call this tool again with a larger count or broader time window to fetch older pages." : ""}`;
 
       return mcpSuccessResponse(`${summaryText}\n\n${formattedPosts}`);
     } catch (error) {
@@ -1166,11 +1169,11 @@ server.tool(
 
 server.tool(
   "get-list-posts",
-  "Fetch posts from users in a specified list",
+  "Fetch posts from users in a specified list. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
   {
     list: z.string().describe("The URI of the list (e.g., at://did:plc:abcdef/app.bsky.graph.list/listname)"),
-    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back"),
-    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back")
+    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. The tool auto-paginates internally until this target (or limits) are reached."),
+    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back. Pagination across Bluesky pages is internal.")
   },
   async ({ list, count, type }) => {
     if (!agent) {
@@ -1255,6 +1258,7 @@ server.tool(
       const finalPosts = !useHoursLimit
         ? allPosts.slice(0, count)
         : allPosts;
+      const hasMoreAvailable = Boolean(nextCursor);
 
       // If no posts were found after filtering
       if (finalPosts.length === 0) {
@@ -1265,7 +1269,7 @@ server.tool(
       const formattedPosts = preprocessPosts(finalPosts);
 
       // Add summary information
-      const summaryText = formatSummaryText(finalPosts.length, "list");
+      const summaryText = `${formatSummaryText(finalPosts.length, "list")}${hasMoreAvailable ? "\n\nMore list posts are available. Pagination is handled internally; call this tool again with a larger count or broader time window to fetch older pages." : ""}`;
 
       return mcpSuccessResponse(`${summaryText}\n\n${formattedPosts}`);
     } catch (error) {
@@ -1276,11 +1280,11 @@ server.tool(
 
 server.tool(
   "get-user-posts",
-  "Fetch posts from a specific user",
+  "Fetch posts from a specific user. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
   {
     user: z.string().describe("The handle or DID of the user (e.g., alice.bsky.social)"),
-    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back"),
-    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back"),
+    count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. The tool auto-paginates internally until this target (or limits) are reached."),
+    type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back. Pagination across Bluesky pages is internal."),
     filter: z.enum([
       "posts_with_replies",
       "posts_no_replies",
@@ -1375,6 +1379,8 @@ server.tool(
           ? allPosts.slice(0, count)
           : allPosts;
 
+        const hasMoreAvailable = Boolean(nextCursor);
+
         // If no posts were found after filtering
         if (finalPosts.length === 0) {
           return mcpSuccessResponse(`No posts found from @${user}.`);
@@ -1384,7 +1390,7 @@ server.tool(
         const formattedPosts = preprocessPosts(finalPosts);
 
         // Add summary information
-        const summaryText = formatSummaryText(finalPosts.length, "user");
+        const summaryText = `${formatSummaryText(finalPosts.length, "user")}${hasMoreAvailable ? "\n\nMore posts are available. Pagination is handled internally; call this tool again with a larger count or broader time window to fetch older pages." : ""}`;
 
         return mcpSuccessResponse(`${summaryText}\n\n${formattedPosts}`);
       } catch (profileError) {
@@ -1398,10 +1404,10 @@ server.tool(
 
 server.tool(
   "get-follows",
-  "Get a list of users that a person follows",
+  "Get a list of users that a person follows. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
   {
     user: z.string().describe("The handle or DID of the user (e.g., alice.bsky.social)"),
-    limit: z.number().min(1).max(500).default(500).describe("Maximum number of follows to fetch (1-500)"),
+    limit: z.number().min(1).max(500).default(500).describe("Maximum number of follows to fetch (1-500). The tool auto-paginates internally until this target (or limits) are reached."),
   },
   async ({ user, limit }) => {
     if (!agent) {
@@ -1482,7 +1488,7 @@ ${follow.indexedAt ? `Following since: ${new Date(follow.indexedAt).toLocaleStri
         }).join("\n\n");
         
         // Create a summary
-        const summaryText = `Retrieved ${allFollows.length} users that @${user} follows.${nextCursor ? ' More results are available.' : ''}`;
+        const summaryText = `Retrieved ${allFollows.length} users that @${user} follows.${nextCursor ? ' More results are available. Pagination is handled internally; call this tool again with a larger limit to fetch additional pages.' : ''}`;
         
         return mcpSuccessResponse(`${summaryText}\n\n${formattedFollows}`);
         
@@ -1497,10 +1503,10 @@ ${follow.indexedAt ? `Following since: ${new Date(follow.indexedAt).toLocaleStri
 
 server.tool(
   "get-followers",
-  "Get a list of users that follow a person",
+  "Get a list of users that follow a person. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
   {
     user: z.string().describe("The handle or DID of the user (e.g., alice.bsky.social)"),
-    limit: z.number().min(1).max(500).default(500).describe("Maximum number of followers to fetch (1-500)"),
+    limit: z.number().min(1).max(500).default(500).describe("Maximum number of followers to fetch (1-500). The tool auto-paginates internally until this target (or limits) are reached."),
   },
   async ({ user, limit }) => {
     if (!agent) {
@@ -1581,7 +1587,7 @@ ${follower.indexedAt ? `Following since: ${new Date(follower.indexedAt).toLocale
         }).join("\n\n");
         
         // Create a summary
-        const summaryText = `Retrieved ${allFollowers.length} followers of @${user}.${nextCursor ? ' More results are available.' : ''}`;
+        const summaryText = `Retrieved ${allFollowers.length} followers of @${user}.${nextCursor ? ' More results are available. Pagination is handled internally; call this tool again with a larger limit to fetch additional pages.' : ''}`;
         
         return mcpSuccessResponse(`${summaryText}\n\n${formattedFollowers}`);
         
@@ -1596,10 +1602,10 @@ ${follower.indexedAt ? `Following since: ${new Date(follower.indexedAt).toLocale
 
 server.tool(
   "get-post-likes",
-  "Get information about users who have liked a specific post",
+  "Get information about users who have liked a specific post. Pagination is handled internally via Bluesky cursors; callers do not need to pass a cursor.",
   {
     uri: z.string().describe("The URI of the post to get likes for (e.g., at://did:plc:abcdef/app.bsky.feed.post/123)"),
-    limit: z.number().min(1).max(100).default(100).describe("Maximum number of likes to fetch (1-100)"),
+    limit: z.number().min(1).max(100).default(100).describe("Maximum number of likes to fetch (1-100). The tool auto-paginates internally until this target (or limits) are reached."),
   },
   async ({ uri, limit }) => {
     if (!agent) {
@@ -1654,7 +1660,7 @@ ${like.indexedAt ? `Liked at: ${new Date(like.indexedAt).toLocaleString()}` : ''
       }).join("\n\n");
       
       // Create a summary
-      const summaryText = `Retrieved ${likes.length} likes for the post.${likesResponse.data.cursor ? ' More likes are available.' : ''}`;
+      const summaryText = `Retrieved ${likes.length} likes for the post.${likesResponse.data.cursor ? ' More likes are available. Pagination is handled internally; call this tool again with a larger limit to fetch additional pages.' : ''}`;
       
       return mcpSuccessResponse(`${summaryText}\n\n${formattedLikes}`);
       
