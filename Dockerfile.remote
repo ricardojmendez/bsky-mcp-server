@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1.7
+FROM oven/bun:1.4.4 AS bun-source
+
+FROM node:24-slim AS build
+COPY --from=bun-source /usr/local/bin/bun /usr/local/bin/bun
+
+# Native build deps for better-sqlite3 (node-gyp → python3 + make + g++)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 make g++ ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
+
+COPY tsconfig.json ./
+COPY src ./src
+COPY test ./test
+RUN bun run build
+
+# --- runtime -----------------------------------------------------------------
+
+FROM node:24-slim
+
+# Minimal runtime; no build tools.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/build ./build
+COPY --from=build /app/package.json ./package.json
+
+# The default `node` user is uid/gid 1000 on the official image. Match this
+# to the data-dir owner on the host so bind-mounted files are writable.
+USER node
+
+ENV NODE_ENV=production
+
+# Cap V8's old-space heap well below the container's mem_limit (see
+# deploy/compose.yaml). This is the *primary* memory guard: if the heap
+# runs away, V8 throws "JavaScript heap out of memory" and the process
+# exits cleanly, so `restart: unless-stopped` brings it back — instead of
+# the kernel SIGKILLing it mid-request (or, with no container limit at all,
+# triggering a host-wide OOM as in the 2026-05-29 incident). Tune in tandem
+# with mem_limit: keep this lower by enough to cover non-heap RSS (native
+# better-sqlite3/undici buffers + Node baseline, ~100-130 MB).
+ENV NODE_OPTIONS="--max-old-space-size=256"
+
+EXPOSE 8787
+
+CMD ["node", "build/src/remote/index.js"]
