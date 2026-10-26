@@ -53,6 +53,8 @@ For LLM clients (including Claude), prefer deterministic paging by setting `maxP
 
 This works in both stdio and remote MCP modes because they use the same tool definitions from the same server code.
 
+The OAuth transport also registers these tools through the same module. Run it with `bun run start:oauth` after building. OAuth uses Node for its SQLite native module; the stdio and Osaurus endpoints continue to run with Bun. See [deployment instructions](deploy/README.md) for OAuth configuration.
+
 Example flow for page-by-page traversal with an MCP client:
 
 1. Call `get-user-posts` with `count`, `type`, and `maxPages: 1` (no cursor on first call).
@@ -106,7 +108,7 @@ Follow the steps to set up MCP with your client of choice. For example, to set u
     "mcpServers": {
       "bluesky": {
         "command": "/Users/your-username/.bun/bin/bun",
-        "args": ["/absolute/path/to/bsky-mcp-server/src/index.ts"],
+        "args": ["/absolute/path/to/bsky-mcp-server/build/src/index.js"],
         "env": {
             "BLUESKY_IDENTIFIER": "your-bluesky-handle",
             "BLUESKY_APP_PASSWORD": "your-app-password",
@@ -117,7 +119,7 @@ Follow the steps to set up MCP with your client of choice. For example, to set u
   }
 ```
 
-**Important:** Use the absolute path to your Bun binary (typically `~/.bun/bin/bun` on macOS/Linux) and the absolute path to `src/index.ts`.
+**Important:** Use the absolute path to your Bun binary (typically `~/.bun/bin/bun` on macOS/Linux) and the absolute path to `build/src/index.js` after running `bun run build`.
 
 For more details about running MCP servers in Claude for desktop, see https://modelcontextprotocol.io/quickstart/user
 

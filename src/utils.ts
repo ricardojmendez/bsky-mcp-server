@@ -1,4 +1,4 @@
-import { AtpAgent } from "@atproto/api";
+import { Agent } from "@atproto/api";
 import { RichText } from '@atproto/api'
 
 
@@ -70,7 +70,57 @@ export interface McpErrorResponse {
   [key: string]: unknown;
 }
 
+export function mcpLog(message: string): void {
+  if (process.env.LOG_RESPONSES === 'true') {
+    // See https://modelcontextprotocol.io/docs/tools/debugging - we should use the server.sendLoggingMessage method, but it is not working for some reason
+    console.error(message);
+  }
+}
 
+/**
+ * Defense in depth against content-based tool-output rejection.
+ *
+ * Anthropic publishes a canary string whose sole purpose is to trip its
+ * safety classifiers — `ANTHROPIC_MAGIC_STRING_TRIGGER_REFUSAL_` followed
+ * by a hex digest. When a Bluesky user slips one into a bio, a post, a
+ * profile description, etc., any tool that surfaces that text back
+ * through Claude produces an empty/redacted tool_result client-side,
+ * which appears to the user as a 60s "timed out" with no content.
+ *
+ * Since this server relays arbitrary user-generated content, one cheeky
+ * follow is enough to break tools like `get-follows`, `get-profile`,
+ * `get-timeline-posts`, etc. Scrub the literal pattern at the response
+ * boundary so it can't reach the classifier. This is not a general
+ * censorship hook — it targets exactly the published canary.
+ */
+const REFUSAL_CANARY_RE = /ANTHROPIC_MAGIC_STRING_TRIGGER_REFUSAL_[A-Za-z0-9]+/g;
+
+export function redactRefusalCanary(text: string): string {
+  return text.replace(REFUSAL_CANARY_RE, '[redacted: refusal-trigger canary]');
+}
+
+export function mcpErrorResponse(message: string): McpErrorResponse {
+  const scrubbed = redactRefusalCanary(message);
+  mcpLog(scrubbed);
+  return {
+    isError: true,
+    content: [{
+      type: "text",
+      text: scrubbed
+    }]
+  };
+}
+
+export function mcpSuccessResponse(text: string): McpSuccessResponse {
+  const scrubbed = redactRefusalCanary(text);
+  mcpLog(scrubbed);
+  return {
+    content: [{
+      type: "text",
+      text: scrubbed
+    }]
+  };
+}
 
 
 /**
@@ -84,7 +134,7 @@ export function getFeedNameFromId(id: string): string {
     'discover': 'Discover',
     'for-you': 'For You'
   };
-  
+
   return knownFeeds[id] || id;
 }
 
@@ -95,17 +145,17 @@ export function getFeedNameFromId(id: string): string {
  */
 export function cleanHandle(input: string): string {
   if (!input) return '';
-  
+
   // If it's a DID, return it as is
   if (input.startsWith('did:')) {
     return input;
   }
-  
+
   // If it has a leading @, remove it
   if (input.startsWith('@')) {
     return input.substring(1);
   }
-  
+
   // Otherwise return as is
   return input;
 }
@@ -119,10 +169,10 @@ export function cleanHandle(input: string): string {
  */
 export function facetsToMarkdown(text: string, facets?: any[]): string {
   if (!text) return '';
-  
+
   // Initialize RichText with the text and facets
   const rt = new RichText({ text, facets: facets ?? [] });
-  
+
   // Transform segments into Markdown
   let markdown = '';
   for (const segment of rt.segments()) {
@@ -137,7 +187,7 @@ export function facetsToMarkdown(text: string, facets?: any[]): string {
       markdown += segment.text;
     }
   }
-  
+
   return markdown;
 }
 
@@ -159,23 +209,23 @@ export function formatSummaryText(postsCount: number, entityType: string = 'feed
  * @returns The feed/list information or null if invalid
  */
 export async function validateUri(
-  agent: AtpAgent, 
-  uri: string, 
+  agent: Agent,
+  uri: string,
   type: 'feed' | 'list'
 ): Promise<any | null> {
   try {
     let response;
-    
+
     if (type === 'list' || uri.includes('app.bsky.graph.list')) {
       response = await agent.app.bsky.graph.getList({ list: uri });
     } else {
       response = await agent.app.bsky.feed.getFeedGenerator({ feed: uri });
     }
-    
+
     if (!response.success) {
       return null;
     }
-    
+
     return response.data;
   } catch (error) {
     return null;
@@ -189,20 +239,20 @@ export async function validateUri(
 export function debugPostStructure(post: any): void {
   console.error('DEBUG POST STRUCTURE:');
   console.error('Post has record:', !!post.record);
-  
+
   if (post.record) {
     console.error('Record properties:', Object.keys(post.record));
     console.error('Has facets:', !!post.record.facets);
-    
+
     if (post.record.facets) {
       console.error('First facet:', JSON.stringify(post.record.facets[0], null, 2));
     }
   }
-  
+
   // Check if facets might be at another location
   console.error('Post properties:', Object.keys(post));
   console.error('Has facets at root:', !!post.facets);
-  
+
   if (post.facets) {
     console.error('First facet at root:', JSON.stringify(post.facets[0], null, 2));
   }
@@ -210,7 +260,7 @@ export function debugPostStructure(post: any): void {
 
 /**
  * Helper function to escape XML special characters
- * @param unsafe The string to escape 
+ * @param unsafe The string to escape
  * @returns The escaped string
  */
 export function escapeXml(unsafe: string): string {
@@ -232,13 +282,13 @@ export function parseBskyUrl(url: string): { handle: string, rkey: string } | nu
   try {
     // Remove any @ prefix if provided
     const cleanUrl = url.trim().replace(/^@/, '');
-    
+
     // Match patterns like https://bsky.app/profile/username.bsky.social/post/postid
     const regex = /https?:\/\/bsky\.app\/profile\/([^\/]+)\/post\/([^\/\?#]+)/;
     const match = cleanUrl.match(regex);
-    
+
     if (!match) return null;
-    
+
     return {
       handle: match[1],
       rkey: match[2]
@@ -251,23 +301,23 @@ export function parseBskyUrl(url: string): { handle: string, rkey: string } | nu
 /**
  * Convert a Bluesky post URL to an AT URI
  * @param url The Bluesky web URL (e.g., https://bsky.app/profile/username.bsky.social/post/postid)
- * @param agent The AtpAgent instance to use for handle resolution
+ * @param agent The Agent instance to use for handle resolution
  * @returns The AT URI or null if conversion failed
  */
-export async function convertBskyUrlToAtUri(url: string, agent: AtpAgent): Promise<string | null> {
+export async function convertBskyUrlToAtUri(url: string, agent: Agent): Promise<string | null> {
   try {
     const parsed = parseBskyUrl(url);
     if (!parsed) return null;
-    
+
     // Resolve the handle to a DID
     const resolveResponse = await agent.resolveHandle({ handle: parsed.handle });
-    
+
     if (!resolveResponse.success) {
       return null;
     }
-    
+
     const did = resolveResponse.data.did;
-    
+
     // Construct the AT URI
     return `at://${did}/app.bsky.feed.post/${parsed.rkey}`;
   } catch (error) {
@@ -285,4 +335,3 @@ export function extractFirstUrl(text: string): string | null {
   const match = text.match(urlRegex);
   return match ? match[0] : null;
 }
-
