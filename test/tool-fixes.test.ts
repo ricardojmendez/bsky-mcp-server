@@ -3,6 +3,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Agent } from "@atproto/api";
+// Not re-exported by @atproto/api; this is the copy its client throws.
+import { XRPCError } from "@atproto/xrpc";
 import { registerTools, AgentProvider } from "../src/tools.js";
 import { registerPrompts } from "../src/prompts.js";
 import { parsePostUri } from "../src/utils.js";
@@ -60,7 +62,7 @@ function makePager(items: FeedItem[], limits: number[], opts: PagerOptions = {})
   return async ({ limit, cursor }: { limit?: number; cursor?: string }) => {
     const effective = limit ?? 50;
     if (effective > 100 || effective < 1) {
-      throw new Error(`400 InvalidRequest: limit ${effective} out of range`);
+      throw new XRPCError(400, "InvalidRequest", `limit ${effective} out of range`);
     }
     limits.push(effective);
     const start = cursor ? Number(cursor) : 0;
@@ -84,7 +86,7 @@ function makeAgentFor(tool: PostTool, pager: ReturnType<typeof makePager>): Agen
         getFeed: pager,
         getListFeed: pager,
         getAuthorFeed: pager,
-        getFeedGenerator: async () => ({ success: true, data: { view: {} } }),
+        getFeedGenerator: async () => ({ success: true, data: { view: {}, isOnline: true, isValid: true } }),
       },
       graph: { getList: async () => ({ success: true, data: { list: {}, items: [] } }) },
     } },
@@ -275,24 +277,116 @@ async function testMissingCursorEndsWalk() {
   }
 }
 
-async function testHoursModeStopsAtWindowStart() {
-  // One post every 10 minutes; 24 hours covers posts 0..143.
-  const items = makeItems(300, 10 * MINUTE);
+const STOP_TEXT = /last page fetched had no posts from the last 24 hours/;
+
+async function testHoursModeStopsOnOldPageKeepsCursor() {
+  // One post every 10 minutes; 24 hours covers posts 0..143. Page 3
+  // (posts 200..299) is entirely older than the window, so auto-fetching
+  // stops there, but the API's cursor is handed back, not dropped.
+  const items = makeItems(450, 10 * MINUTE);
+  const expected = items.slice(0, 144).map(i => i.post.uri);
+  for (const tool of POST_TOOLS) {
+    const limits: number[] = [];
+    const { client, close } = await harness(() => makeAgentFor(tool, makePager(items, limits)));
+    try {
+      const text = textOf(await client.callTool({
+        name: tool, arguments: { ...toolTarget(tool), count: 24, type: "hours", maxPages: 5 },
+      }));
+      assert.deepEqual(limits, [100, 100, 100], `${tool}: stops after the all-old page`);
+      assert.deepEqual([...new Set(text.match(URI_RE))], expected, `${tool}: shows the window`);
+      assert.equal(nextCursorOf(text), "300", `${tool}: keeps the API cursor`);
+      assert.equal(hasMoreOf(text), true);
+      assert.match(text, STOP_TEXT);
+      assert.doesNotMatch(text, /are available/, "no 'more available' line after the stop");
+      assert.doesNotMatch(text, /no more posts/i);
+    } finally {
+      await close();
+    }
+  }
+}
+
+async function testHoursModeWalkSeesWindowOnce() {
+  const items = makeItems(450, 10 * MINUTE);
   const expected = items.slice(0, 144).map(i => i.post.uri);
   for (const tool of POST_TOOLS) {
     for (const maxPages of [1, 5]) {
       const limits: number[] = [];
       const { client, close } = await harness(() => makeAgentFor(tool, makePager(items, limits)));
       try {
-        const { seen, responses } = await walk(client, tool, { ...toolTarget(tool), count: 24, type: "hours", maxPages });
+        const { seen } = await walk(client, tool, { ...toolTarget(tool), count: 24, type: "hours", maxPages });
         assertEachOnce(seen, expected, `${tool} hours maxPages=${maxPages}`);
         assert.ok(limits.every(l => l === 100), `hours mode pages of 100; got ${limits.join(",")}`);
-        assert.match(responses[responses.length - 1], /24-hour window/,
-          "final response says the time window was reached");
       } finally {
         await close();
       }
     }
+  }
+}
+
+async function testHoursModeBackdatedLastItem() {
+  // 99 recent posts, then one backdated 72 hours at the end of page 1,
+  // then 50 more recent posts on page 2. One old item is not proof that
+  // the window is over.
+  const items = makeItems(150, MINUTE);
+  items[99] = makePost(99, new Date(NOW - 72 * HOUR).toISOString());
+  const expected = items.filter((_, i) => i !== 99).map(i => i.post.uri);
+  for (const maxPages of [1, 5]) {
+    const limits: number[] = [];
+    const { client, close } = await harness(() => makeAgentFor("get-timeline-posts", makePager(items, limits)));
+    try {
+      const { seen, responses } = await walk(client, "get-timeline-posts", { count: 24, type: "hours", maxPages });
+      assertEachOnce(seen, expected, `backdated last item maxPages=${maxPages}`);
+      assert.ok(responses.every(r => !STOP_TEXT.test(r)), "a mixed page does not stop paging");
+    } finally {
+      await close();
+    }
+  }
+}
+
+async function testHoursModeNonChronologicalFeed() {
+  // A custom feed mixes old and new posts; page 2 happens to be all old.
+  const recent = (i: number) => new Date(NOW - ((i * 7919) % 600) * MINUTE).toISOString();
+  const old = (i: number) => new Date(NOW - (72 + (i % 50)) * HOUR).toISOString();
+  const items = Array.from({ length: 330 }, (_, i) =>
+    makePost(i, (i >= 100 && i < 200) || i % 3 === 0 ? old(i) : recent(i)));
+  const inWindow = items.filter((_, i) => !((i >= 100 && i < 200) || i % 3 === 0)).map(i => i.post.uri);
+
+  const limits: number[] = [];
+  const { client, close } = await harness(() => makeAgentFor("get-feed-posts", makePager(items, limits)));
+  try {
+    const text = textOf(await client.callTool({
+      name: "get-feed-posts", arguments: { ...toolTarget("get-feed-posts"), count: 24, type: "hours", maxPages: 5 },
+    }));
+    assert.deepEqual(limits, [100, 100], "stops after the all-old page 2");
+    assert.equal(nextCursorOf(text), "200", "and keeps the cursor past it");
+    assert.match(text, STOP_TEXT);
+
+    const { seen } = await walk(client, "get-feed-posts",
+      { ...toolTarget("get-feed-posts"), count: 24, type: "hours", maxPages: 5 });
+    assertEachOnce(seen, inWindow, "non-chronological feed walk");
+  } finally {
+    await close();
+  }
+}
+
+async function testHoursModeUnknownTimesAndEmptyPagesAreNotProof() {
+  // Page 2 has no readable times, page 3 is empty (server-filtered), page 4
+  // has recent posts again: none of the first three is proof of the end.
+  const items = makeItems(400, MINUTE);
+  for (let i = 100; i < 200; i++) delete items[i].post.record.createdAt;
+  const keep = (_: FeedItem, i: number) => i < 200 || i >= 300;
+  const limits: number[] = [];
+  const { client, close } = await harness(() =>
+    makeAgentFor("get-timeline-posts", makePager(items, limits, { keep })));
+  try {
+    const text = textOf(await client.callTool({
+      name: "get-timeline-posts", arguments: { count: 24, type: "hours", maxPages: 5 },
+    }));
+    assert.deepEqual(limits, [100, 100, 100, 100]);
+    assert.ok(text.includes(postUri(399)), "page 4 was fetched and shown");
+    assert.doesNotMatch(text, STOP_TEXT);
+  } finally {
+    await close();
   }
 }
 
@@ -361,13 +455,14 @@ async function testNotificationsWalk() {
 
 async function testFollowersEmptyPageKeepsCursor() {
   const limits: number[] = [];
+  const subject = { did: AUTHOR_DID, handle: "author.test" };
   const agent = {
     getProfile: async () => ({ success: true, data: { did: AUTHOR_DID, handle: "author.test" } }),
     app: { bsky: { graph: { getFollowers: async ({ limit, cursor }: any) => {
       limits.push(limit);
       return cursor
-        ? { success: true, data: { followers: [{ did: "did:plc:f1", handle: "f1.test" }], cursor: undefined } }
-        : { success: true, data: { followers: [], cursor: "c1" } };
+        ? { success: true, data: { subject, followers: [{ did: "did:plc:f1", handle: "f1.test" }], cursor: undefined } }
+        : { success: true, data: { subject, followers: [], cursor: "c1" } };
     } } } },
   } as unknown as Agent;
   const { client, close } = await harness(() => agent);
@@ -377,6 +472,211 @@ async function testFollowersEmptyPageKeepsCursor() {
     }));
     assert.equal(nextCursorOf(text), "c1", "empty page must still report its cursor");
     assert.equal(hasMoreOf(text), true);
+  } finally {
+    await close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Page failures and empty-result wording, across every paginated tool.
+//
+// The real client (@atproto/xrpc) never returns success: false: it throws
+// an XRPCError for any HTTP error or invalid response, and wraps network
+// errors the same way. The fakes below throw accordingly.
+
+type PageParams = { limit?: number; cursor?: string };
+type ListPager = (params: PageParams) => Promise<{ success: true; data: any }>;
+
+interface ListCase {
+  name: string;
+  args: Record<string, unknown>;
+  /** Builds item i of this tool's list, and the URI-like marker shown for it. */
+  item: (i: number) => any;
+  marker: (i: number) => string;
+  key: string;
+  /** Other fields the lexicon requires in this endpoint's output. */
+  extra?: Record<string, unknown>;
+  agent: (page: ListPager) => any;
+  absolute: RegExp;
+}
+
+const profileOk = async () => ({ success: true, data: { did: AUTHOR_DID, handle: "author.test" } });
+
+const LIST_CASES: ListCase[] = [
+  ...POST_TOOLS.map((tool): ListCase => ({
+    name: tool,
+    args: { ...toolTarget(tool), count: 150, type: "posts", maxPages: 5 },
+    item: i => makePost(i, new Date(NOW - i * MINUTE).toISOString()),
+    marker: postUri,
+    key: "feed",
+    agent: page => makeAgentFor(tool, page as any),
+    absolute: {
+      "get-timeline-posts": /No timeline posts found\./,
+      "get-feed-posts": /No posts found in the feed/,
+      "get-list-posts": /No posts found from the list/,
+      "get-user-posts": /No posts found from @/,
+    }[tool],
+  })),
+  {
+    name: "get-notifications", args: { limit: 150, maxPages: 5 },
+    item: i => ({ uri: postUri(i), cid: `c${i}`, reason: "like", isRead: false, indexedAt: new Date(NOW).toISOString(),
+      author: { did: `did:plc:u${i}`, handle: `u${i}.test` }, record: {} }),
+    marker: postUri, key: "notifications",
+    agent: page => ({ app: { bsky: { notification: { listNotifications: page } } } }),
+    absolute: /No notifications found/,
+  },
+  {
+    name: "get-liked-posts", args: { limit: 100, maxPages: 5 },
+    item: i => makePost(i, new Date(NOW - i * MINUTE).toISOString()),
+    marker: postUri, key: "feed",
+    agent: page => ({ did: "did:plc:me", app: { bsky: { feed: { getActorLikes: page } } } }),
+    absolute: /You haven't liked any posts/,
+  },
+  {
+    name: "get-follows", args: { user: "author.test", limit: 150, maxPages: 5 },
+    item: i => ({ did: `did:plc:f${i}x`, handle: `f${i}.test` }),
+    marker: i => `did:plc:f${i}x`, key: "follows", extra: { subject: { did: AUTHOR_DID, handle: "author.test" } },
+    agent: page => ({ did: "did:plc:me", getProfile: profileOk, app: { bsky: { graph: { getFollows: page } } } }),
+    absolute: /doesn't follow anyone/,
+  },
+  {
+    name: "get-follows (self, PDS records)", args: { user: "author.test", limit: 150, maxPages: 5 },
+    item: i => ({ uri: `at://${AUTHOR_DID}/app.bsky.graph.follow/r${i}x`, cid: `c${i}`, value: { subject: `did:plc:f${i}x` } }),
+    marker: i => `did:plc:f${i}x`, key: "records",
+    agent: page => ({
+      did: AUTHOR_DID, getProfile: profileOk,
+      com: { atproto: { repo: { listRecords: page } } },
+      app: { bsky: { actor: { getProfiles: async () => ({ success: true, data: { profiles: [] } }) } } },
+    }),
+    absolute: /doesn't follow anyone/,
+  },
+  {
+    name: "get-followers", args: { user: "author.test", limit: 150, maxPages: 5 },
+    item: i => ({ did: `did:plc:f${i}x`, handle: `f${i}.test` }),
+    marker: i => `did:plc:f${i}x`, key: "followers", extra: { subject: { did: AUTHOR_DID, handle: "author.test" } },
+    agent: page => ({ getProfile: profileOk, app: { bsky: { graph: { getFollowers: page } } } }),
+    absolute: /doesn't have any followers/,
+  },
+];
+
+const POST_LIKES_CASE: ListCase = {
+  name: "get-post-likes", args: { uri: postUri(1), limit: 100 },
+  item: i => ({ actor: { did: `did:plc:f${i}x`, handle: `f${i}.test` }, createdAt: new Date(NOW).toISOString(), indexedAt: new Date(NOW).toISOString() }),
+  marker: i => `did:plc:f${i}x`, key: "likes", extra: { uri: postUri(1) },
+  agent: page => ({ app: { bsky: { feed: {
+    getPostThread: async () => ({ success: true, data: { thread: {
+      $type: "app.bsky.feed.defs#threadViewPost", post: makePost(1, new Date(NOW).toISOString()).post,
+    } } }),
+    getLikes: page,
+  } } } }),
+  absolute: /No likes found/,
+};
+
+const PARTIAL = /on (the pages fetched|this page)/;
+
+/** A list endpoint over `items`; call n (0-based) throws failures[n] if set. */
+function listPager(c: ListCase, items: any[], failures: Record<number, Error> = {}): ListPager {
+  const pager = makePager(items, []);
+  let call = 0;
+  return async (params: PageParams) => {
+    const n = call++;
+    if (failures[n]) throw failures[n];
+    // Pages of at most 60, so every tool asks for a second page.
+    const r = await pager({ ...params, limit: Math.min(params.limit ?? 50, 60) });
+    return { success: true, data: { ...c.extra, [c.key]: r.data.feed, cursor: r.data.cursor } };
+  };
+}
+
+const rateLimited = () => new XRPCError(429, "RateLimitExceeded", "Rate Limit Exceeded");
+const networkDown = () => new TypeError("fetch failed: connection reset");
+
+async function testFirstPageThrowIsAnError() {
+  for (const c of LIST_CASES) {
+    for (const [err, message] of [[rateLimited(), /Rate Limit Exceeded/], [networkDown(), /connection reset/]] as const) {
+      const items = Array.from({ length: 50 }, (_, i) => c.item(i));
+      const { client, close } = await harness(() => c.agent(listPager(c, items, { 0: err })) as Agent);
+      try {
+        const result: any = await client.callTool({ name: c.name.split(" ")[0], arguments: c.args });
+        assert.equal(result.isError, true, `${c.name}: failed first page must be an error`);
+        assert.match(result.content[0].text, message, `${c.name}: error carries the cause`);
+      } finally {
+        await close();
+      }
+    }
+  }
+}
+
+async function testLaterPageThrowKeepsWhatWasFetched() {
+  for (const c of LIST_CASES) {
+    for (const [err, message] of [[rateLimited(), /Rate Limit Exceeded/], [networkDown(), /connection reset/]] as const) {
+      const items = Array.from({ length: 300 }, (_, i) => c.item(i));
+      const { client, close } = await harness(() => c.agent(listPager(c, items, { 1: err })) as Agent);
+      try {
+        const text = textOf(await client.callTool({ name: c.name.split(" ")[0], arguments: c.args }));
+        assert.ok(text.includes(c.marker(0)) && text.includes(c.marker(59)), `${c.name}: shows page 1`);
+        assert.ok(!text.includes(c.marker(60)), `${c.name}: nothing from the failed page`);
+        assert.equal(nextCursorOf(text), "60", `${c.name}: cursor retries the failed page`);
+        assert.match(text, /page failed to load/i, `${c.name}: says a page failed`);
+        assert.match(text, message, `${c.name}: note carries the cause`);
+      } finally {
+        await close();
+      }
+    }
+  }
+}
+
+async function testEmptyResultWording() {
+  for (const c of [...LIST_CASES, POST_LIKES_CASE]) {
+    const tool = c.name.split(" ")[0];
+    const items = Array.from({ length: 10 }, (_, i) => c.item(i));
+    // [label, items, start cursor, server-side keep, failures, absolute?]
+    const scenarios: Array<[string, any[], string | undefined, PagerOptions["keep"], Record<number, Error>, boolean]> = [
+      ["whole list empty", [], undefined, undefined, {}, true],
+      ["empty page, cursor left", items, undefined, () => false, {}, false],
+      ["started from a cursor", [], "5", undefined, {}, false],
+    ];
+    if (c !== POST_LIKES_CASE) {
+      scenarios.push(["empty page, then a failed page", items, undefined, () => false, { 1: rateLimited() }, false]);
+    }
+    for (const [label, list, start, keep, failures, absolute] of scenarios) {
+      const pager = makePager(list, [], { keep, overReturn: 0 });
+      // Empty page with a cursor: page size 5 out of 10 filtered items.
+      let call = 0;
+      const page: ListPager = async params => {
+        const n = call++;
+        if (failures[n]) throw failures[n];
+        const r = await pager({ ...params, limit: Math.min(params.limit ?? 50, 5) });
+        return { success: true, data: { ...c.extra, [c.key]: r.data.feed, cursor: r.data.cursor } };
+      };
+      const args = { ...c.args, ...(c.args.maxPages ? { maxPages: failures[1] ? 2 : 1 } : {}), ...(start ? { cursor: start } : {}) };
+      const { client, close } = await harness(() => c.agent(page) as Agent);
+      try {
+        const text = textOf(await client.callTool({ name: tool, arguments: args }));
+        if (absolute) {
+          assert.match(text, c.absolute, `${c.name} / ${label}: absolute claim`);
+          assert.equal(hasMoreOf(text), false);
+        } else {
+          assert.doesNotMatch(text, c.absolute, `${c.name} / ${label}: no absolute claim`);
+          assert.match(text, PARTIAL, `${c.name} / ${label}: says only this page/these pages`);
+        }
+      } finally {
+        await close();
+      }
+    }
+  }
+}
+
+async function testHoursModeShowsPostsWithUnknownTime() {
+  const items = makeItems(30, MINUTE);
+  delete items[10].post.record.createdAt;
+  items[20].post.record.createdAt = "not a date";
+  const { client, close } = await harness(() => makeAgentFor("get-timeline-posts", makePager(items, [])));
+  try {
+    const text = textOf(await client.callTool({
+      name: "get-timeline-posts", arguments: { count: 24, type: "hours", maxPages: 5 },
+    }));
+    assert.ok(text.includes(postUri(10)), "post with no createdAt is shown");
+    assert.ok(text.includes(postUri(20)), "post with an unreadable createdAt is shown");
   } finally {
     await close();
   }
@@ -419,6 +719,7 @@ async function testTrendsLegacyFieldsStillShown() {
       { topic: "t", postCount: 42, startTime: "2026-12-17T10:00:00.000Z", link: "/x" },
       { topic: "u", postCount: 3, startTime: "not a date", link: "/y" },
     ],
+    suggested: [],
   }));
   try {
     const text = textOf(await client.callTool({ name: "get-trends", arguments: {} }));
@@ -557,10 +858,18 @@ async function main() {
     ["count mode: server returning more than asked", testServerReturnsMoreThanAsked],
     ["empty page with a cursor hands the cursor back", testEmptyPageWithCursorKeepsCursor],
     ["missing cursor ends the walk", testMissingCursorEndsWalk],
-    ["hours mode: stops at the window start (all four tools)", testHoursModeStopsAtWindowStart],
+    ["hours mode: stops after an all-old page, keeps the cursor (all four tools)", testHoursModeStopsOnOldPageKeepsCursor],
+    ["hours mode: walking cursors shows the window once (all four tools)", testHoursModeWalkSeesWindowOnce],
+    ["hours mode: one backdated last item does not stop paging", testHoursModeBackdatedLastItem],
+    ["hours mode: non-chronological feed with old items scattered", testHoursModeNonChronologicalFeed],
+    ["hours mode: unknown times and empty pages do not stop paging", testHoursModeUnknownTimesAndEmptyPagesAreNotProof],
     ["hours mode: 500-post cap resumes at the cursor", testHoursModeTotalCapResumes],
     ["hours mode: recent repost of an old post", testHoursModeRecentRepostOfOldPost],
     ["get-notifications: walk sees every notification once", testNotificationsWalk],
+    ["paginated tools: a thrown first page is an error with its cause", testFirstPageThrowIsAnError],
+    ["paginated tools: a thrown later page keeps what was fetched", testLaterPageThrowKeepsWhatWasFetched],
+    ["paginated tools: absolute 'none' only for a whole, empty list", testEmptyResultWording],
+    ["hours mode: posts with no readable time are shown", testHoursModeShowsPostsWithUnknownTime],
     ["get-followers: empty page keeps its cursor", testFollowersEmptyPageKeepsCursor],
     ["get-trends: current API shape prints no undefined fields", testTrendsCurrentShape],
     ["get-trends: legacy fields shown only when valid", testTrendsLegacyFieldsStillShown],
