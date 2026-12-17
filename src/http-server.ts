@@ -8,6 +8,13 @@ import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { debugLog } from "./index.js";
+import {
+  checkLocalRequest,
+  formatHostForUrl,
+  ignoredEnvWarnings,
+  isLoopbackBindHost,
+  parseAllowList,
+} from "./local-only.js";
 
 type HeaderBlueskyCredentials = {
   identifier?: string;
@@ -193,20 +200,13 @@ function patchResponseSanitizer(res: ServerResponse): void {
   };
 }
 
-function parseCsvEnv(value: string | undefined): string[] | undefined {
-  if (!value) {
-    return undefined;
+// `origin` is the request's Origin after the local-only guard accepted it.
+function addCorsHeaders(res: ServerResponse, origin: string | undefined): void {
+  res.setHeader("Vary", "Origin");
+  if (!origin) {
+    return;
   }
 
-  const items = value
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-
-  return items.length > 0 ? items : undefined;
-}
-
-function addCorsHeaders(res: ServerResponse, origin: string): void {
   res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, BLUESKY_IDENTIFIER, BLUESKY_APP_PASSWORD, BLUESKY_SERVICE_URL, X-BLUESKY-IDENTIFIER, X-BLUESKY-APP-PASSWORD, X-BLUESKY-SERVICE-URL");
@@ -305,12 +305,29 @@ async function startRemoteServer(): Promise<void> {
   const host = process.env.MCP_HOST || "127.0.0.1";
   const port = Number(process.env.MCP_PORT || "3333");
   const mcpPath = process.env.MCP_PATH || "/mcp";
-  const corsOrigin = process.env.MCP_CORS_ORIGIN || "*";
   const sanitizeOutput = process.env.MCP_DISABLE_OUTPUT_SANITIZATION !== "true";
 
-  const enableDnsRebindingProtection = process.env.MCP_ENABLE_DNS_REBINDING_PROTECTION === "true";
-  const allowedHosts = parseCsvEnv(process.env.MCP_ALLOWED_HOSTS);
-  const allowedOrigins = parseCsvEnv(process.env.MCP_ALLOWED_ORIGINS);
+  if (!isLoopbackBindHost(host)) {
+    console.error(
+      `Refusing to start: MCP_HOST=${host} is not a loopback address. This server only accepts requests from this machine; ` +
+        "use 127.0.0.1, ::1 or localhost. To serve other machines, use the OAuth server instead (bun run start:oauth).",
+    );
+    process.exit(1);
+  }
+
+  for (const warning of ignoredEnvWarnings(process.env)) {
+    console.error(warning);
+  }
+
+  const allowedHosts = parseAllowList(process.env.MCP_ALLOWED_HOSTS);
+  const allowedOrigins = parseAllowList(process.env.MCP_ALLOWED_ORIGINS);
+  for (const [name, list] of [["MCP_ALLOWED_HOSTS", allowedHosts], ["MCP_ALLOWED_ORIGINS", allowedOrigins]] as const) {
+    if (list.ignored.length > 0) {
+      console.error(`Warning: ${name} entries with "*" are ignored (no wildcards): ${list.ignored.join(", ")}`);
+    }
+  }
+  const localOnlyConfig = { allowedHosts: allowedHosts.entries, allowedOrigins: allowedOrigins.entries };
+  const urlHost = `${formatHostForUrl(host)}:${port}`;
 
   const streamableSessions = new Map<string, StreamableSession>();
   const sseSessions = new Map<string, SseSession>();
@@ -319,20 +336,41 @@ async function startRemoteServer(): Promise<void> {
     host,
     port,
     mcpPath,
-    corsOrigin,
     outputSanitization: sanitizeOutput,
-    dnsRebindingProtection: enableDnsRebindingProtection,
-    hasAllowedHosts: Boolean(allowedHosts && allowedHosts.length > 0),
-    hasAllowedOrigins: Boolean(allowedOrigins && allowedOrigins.length > 0),
+    allowedHosts: allowedHosts.entries,
+    allowedOrigins: allowedOrigins.entries,
   });
 
   const httpServer = createServer(async (req, res) => {
     try {
+      // Runs before anything reads credentials or builds a URL from Host.
+      const decision = checkLocalRequest(
+        {
+          remoteAddress: req.socket.remoteAddress,
+          host: req.headers.host,
+          origin: req.headers.origin,
+        },
+        localOnlyConfig,
+      );
+      if (!decision.allowed) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Forbidden", reason: decision.reason }));
+        debugLog("Rejected non-local request", {
+          reason: decision.reason,
+          method: req.method,
+          remoteAddress: req.socket.remoteAddress,
+          host: req.headers.host,
+          origin: req.headers.origin,
+        });
+        return;
+      }
+      const corsOrigin = decision.origin;
+
       if (sanitizeOutput) {
         patchResponseSanitizer(res);
       }
 
-      const baseUrl = `http://${req.headers.host || `${host}:${port}`}`;
+      const baseUrl = `http://${req.headers.host || urlHost}`;
       const url = new URL(req.url || "/", baseUrl);
       debugLog("Incoming HTTP request", {
         method: req.method,
@@ -438,9 +476,6 @@ async function startRemoteServer(): Promise<void> {
 
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
-          enableDnsRebindingProtection,
-          allowedHosts,
-          allowedOrigins,
           onsessioninitialized: (newSessionId) => {
             streamableSessions.set(newSessionId, {
               transport,
@@ -478,11 +513,7 @@ async function startRemoteServer(): Promise<void> {
           return;
         }
 
-        const transport = new SSEServerTransport("/messages", res, {
-          enableDnsRebindingProtection,
-          allowedHosts,
-          allowedOrigins,
-        });
+        const transport = new SSEServerTransport("/messages", res);
 
         const sessionId = transport.sessionId;
         sseSessions.set(sessionId, {
@@ -544,13 +575,13 @@ async function startRemoteServer(): Promise<void> {
   });
 
   httpServer.listen(port, host, () => {
-    console.error(`Bluesky MCP Server running on streamable HTTP at http://${host}:${port}${mcpPath}`);
-    console.error(`Health endpoint: http://${host}:${port}/health`);
-    console.error(`Legacy SSE endpoint: http://${host}:${port}/sse (POST messages to /messages?sessionId=...)`);
+    console.error(`Bluesky MCP Server running on streamable HTTP at http://${urlHost}${mcpPath}`);
+    console.error(`Health endpoint: http://${urlHost}/health`);
+    console.error(`Legacy SSE endpoint: http://${urlHost}/sse (POST messages to /messages?sessionId=...)`);
     debugLog("Remote HTTP server is listening", {
-      endpoint: `http://${host}:${port}${mcpPath}`,
-      health: `http://${host}:${port}/health`,
-      sse: `http://${host}:${port}/sse`,
+      endpoint: `http://${urlHost}${mcpPath}`,
+      health: `http://${urlHost}/health`,
+      sse: `http://${urlHost}/sse`,
     });
   });
 
