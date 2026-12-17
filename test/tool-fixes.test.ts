@@ -4,6 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Agent } from "@atproto/api";
 import { registerTools, AgentProvider } from "../src/tools.js";
+import { parsePostUri } from "../src/utils.js";
 
 // These tests assert on post URIs and pagination text, never on the exact
 // markup preprocessPosts produces, so they keep holding when the feed
@@ -442,6 +443,78 @@ async function testTrendsEmptyTrendingShowsSuggested() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Bug 3: non-plc DIDs
+
+async function testParsePostUri() {
+  assert.deepEqual(parsePostUri("at://did:plc:abc/app.bsky.feed.post/3kxyz"), { did: "did:plc:abc", rkey: "3kxyz" });
+  assert.deepEqual(parsePostUri("at://did:web:example.com/app.bsky.feed.post/3kxyz"), { did: "did:web:example.com", rkey: "3kxyz" });
+  for (const bad of [
+    "at://alice.test/app.bsky.feed.post/3k",
+    "at://did:plc:abc/app.bsky.feed.like/3k",
+    "at://did:plc:abc/app.bsky.feed.post/",
+    "at://did:plc:abc/app.bsky.feed.post/3k/extra",
+    "https://bsky.app/profile/alice.test/post/3k",
+    "at://did:plc:abc/app.bsky.feed.post/3k?x=1",
+    "",
+  ]) {
+    assert.equal(parsePostUri(bad), null, bad);
+  }
+}
+
+async function testPostThreadAcceptsDidWeb() {
+  const requested: string[] = [];
+  const agent = { app: { bsky: { feed: { getPostThread: async ({ uri }: any) => {
+    requested.push(uri);
+    return { success: true, data: { thread: {
+      $type: "app.bsky.feed.defs#threadViewPost",
+      post: {
+        uri, cid: "c", indexedAt: new Date(NOW).toISOString(),
+        author: { did: "did:web:example.com", handle: "example.com" },
+        record: { text: "hello", createdAt: new Date(NOW).toISOString() },
+      },
+      replies: [],
+    } } };
+  } } } } } as unknown as Agent;
+  const { client, close } = await harness(() => agent);
+  try {
+    const uri = "at://did:web:example.com/app.bsky.feed.post/3kabc";
+    textOf(await client.callTool({ name: "get-post-thread", arguments: { uri } }));
+    assert.deepEqual(requested, [uri]);
+
+    const bad: any = await client.callTool({ name: "get-post-thread", arguments: { uri: "at://example.com/app.bsky.feed.post/3kabc" } });
+    assert.equal(bad.isError, true);
+    assert.equal(requested.length, 1, "invalid URI is rejected before any request");
+  } finally {
+    await close();
+  }
+}
+
+async function testConvertUrlWithDid() {
+  const resolved: string[] = [];
+  const agent = { resolveHandle: async ({ handle }: any) => {
+    resolved.push(handle);
+    return { success: true, data: { did: "did:plc:resolved" } };
+  } } as unknown as Agent;
+  const { client, close } = await harness(() => agent);
+  try {
+    const web = textOf(await client.callTool({ name: "convert-url-to-uri",
+      arguments: { url: "https://bsky.app/profile/did:web:example.com/post/3kabc" } }));
+    assert.match(web, /at:\/\/did:web:example\.com\/app\.bsky\.feed\.post\/3kabc/);
+    const plc = textOf(await client.callTool({ name: "convert-url-to-uri",
+      arguments: { url: "https://bsky.app/profile/did:plc:abc123/post/3kdef" } }));
+    assert.match(plc, /at:\/\/did:plc:abc123\/app\.bsky\.feed\.post\/3kdef/);
+    assert.deepEqual(resolved, [], "a DID in the URL is used as-is, not resolved as a handle");
+
+    const handle = textOf(await client.callTool({ name: "convert-url-to-uri",
+      arguments: { url: "https://bsky.app/profile/alice.test/post/3kghi" } }));
+    assert.match(handle, /at:\/\/did:plc:resolved\/app\.bsky\.feed\.post\/3kghi/);
+    assert.deepEqual(resolved, ["alice.test"]);
+  } finally {
+    await close();
+  }
+}
+
 async function main() {
   const cases: Array<[string, () => Promise<void>]> = [
     ["count mode: walking cursors shows every post once (all four tools)", testCountModeWalkSeesEveryPost],
@@ -458,6 +531,9 @@ async function main() {
     ["get-trends: current API shape prints no undefined fields", testTrendsCurrentShape],
     ["get-trends: legacy fields shown only when valid", testTrendsLegacyFieldsStillShown],
     ["get-trends: empty trending list still shows suggested", testTrendsEmptyTrendingShowsSuggested],
+    ["parsePostUri accepts any DID method, strictly", testParsePostUri],
+    ["get-post-thread accepts did:web authors", testPostThreadAcceptsDidWeb],
+    ["convert-url-to-uri accepts DIDs in the URL", testConvertUrlWithDid],
   ];
 
   let failed = 0;

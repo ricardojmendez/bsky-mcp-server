@@ -274,6 +274,20 @@ export function escapeXml(unsafe: string): string {
 }
 
 /**
+ * Parse an AT URI for a post into its author DID and record key.
+ * Accepts any DID method (did:plc, did:web, ...): all are valid authors.
+ * @returns The DID and rkey, or null if `uri` is not exactly a post URI
+ */
+export function parsePostUri(uri: unknown): { did: string, rkey: string } | null {
+  if (typeof uri !== 'string') return null;
+  const match = /^at:\/\/(did:[^/]+)\/app\.bsky\.feed\.post\/([^/?#\s]+)$/.exec(uri.trim());
+  if (!match) return null;
+  return { did: match[1], rkey: match[2] };
+}
+
+const DID_RE = /^did:[a-z]+:[a-zA-Z0-9._:%-]+$/;
+
+/**
  * Parse a Bluesky web URL and extract the handle and rkey
  * @param url The Bluesky web URL (e.g., https://bsky.app/profile/username.bsky.social/post/postid)
  * @returns An object containing the handle and rkey, or null if the URL is invalid
@@ -300,7 +314,8 @@ export function parseBskyUrl(url: string): { handle: string, rkey: string } | nu
 
 /**
  * Convert a Bluesky post URL to an AT URI
- * @param url The Bluesky web URL (e.g., https://bsky.app/profile/username.bsky.social/post/postid)
+ * @param url The Bluesky web URL (e.g., https://bsky.app/profile/username.bsky.social/post/postid
+ *   or https://bsky.app/profile/did:web:example.com/post/postid)
  * @param agent The Agent instance to use for handle resolution
  * @returns The AT URI or null if conversion failed
  */
@@ -309,14 +324,19 @@ export async function convertBskyUrlToAtUri(url: string, agent: Agent): Promise<
     const parsed = parseBskyUrl(url);
     if (!parsed) return null;
 
-    // Resolve the handle to a DID
-    const resolveResponse = await agent.resolveHandle({ handle: parsed.handle });
-
-    if (!resolveResponse.success) {
-      return null;
+    // Profile URLs can name the account by DID (any method) instead of
+    // handle; only a handle needs resolving.
+    let did: string;
+    if (parsed.handle.startsWith('did:')) {
+      if (!DID_RE.test(parsed.handle)) return null;
+      did = parsed.handle;
+    } else {
+      const resolveResponse = await agent.resolveHandle({ handle: parsed.handle });
+      if (!resolveResponse.success) {
+        return null;
+      }
+      did = resolveResponse.data.did;
     }
-
-    const did = resolveResponse.data.did;
 
     // Construct the AT URI
     return `at://${did}/app.bsky.feed.post/${parsed.rkey}`;

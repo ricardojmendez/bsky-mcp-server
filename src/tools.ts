@@ -7,6 +7,7 @@ import {
   getFeedNameFromId,
   validateUri,
   convertBskyUrlToAtUri,
+  parsePostUri,
   extractFirstUrl,
   mcpErrorResponse,
   mcpSuccessResponse,
@@ -467,7 +468,7 @@ ${profile.labels?.length ? `Labels: ${profile.labels.map((l: any) => l.val).join
     "get-post-thread",
     "Get a full conversation thread for a specific post, showing replies and context",
     {
-      uri: z.string().describe("URI of the post to fetch the thread for (e.g., at://did:plc:abcdef/app.bsky.feed.post/123)"),
+      uri: z.string().describe("AT URI of the post to fetch the thread for: at://<did>/app.bsky.feed.post/<rkey>, with any DID method (e.g., at://did:plc:abcdef/app.bsky.feed.post/123). Use convert-url-to-uri for a bsky.app URL."),
     },
     async ({ uri }) => {
       const agent = getAgent();
@@ -476,13 +477,13 @@ ${profile.labels?.length ? `Labels: ${profile.labels.map((l: any) => l.val).join
       }
 
       try {
-        // Validate the URI format
-        if (!uri.startsWith('at://did:plc:') || !uri.includes('/app.bsky.feed.post/')) {
-          return mcpErrorResponse("Invalid post URI format. Expected format: at://did:plc:abcdef/app.bsky.feed.post/123");
+        // Validate the URI format. Authors may use any DID method.
+        if (!parsePostUri(uri)) {
+          return mcpErrorResponse("Invalid post URI format. Expected format: at://<did>/app.bsky.feed.post/<rkey>, with any DID method (e.g., at://did:plc:abcdef/app.bsky.feed.post/123 or at://did:web:example.com/app.bsky.feed.post/123)");
         }
 
         const response = await agent.app.bsky.feed.getPostThread({
-          uri,
+          uri: uri.trim(),
           depth: 100,
           parentHeight: 100
         });
@@ -505,7 +506,7 @@ ${profile.labels?.length ? `Labels: ${profile.labels.map((l: any) => l.val).join
     "convert-url-to-uri",
     "Convert a Bluesky web URL to an AT URI format that can be used with other tools",
     {
-      url: z.string().describe("Bluesky post URL to convert (e.g., https://bsky.app/profile/username.bsky.social/post/postid)")
+      url: z.string().describe("Bluesky post URL to convert (e.g., https://bsky.app/profile/username.bsky.social/post/postid). The profile part may be a handle or a DID.")
     },
     async ({ url }) => {
       const agent = getAgent();
