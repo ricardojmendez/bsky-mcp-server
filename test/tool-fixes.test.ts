@@ -3,7 +3,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Agent } from "@atproto/api";
-// Not re-exported by @atproto/api; this is the copy its client throws.
+// @atproto/api does not export XRPCError (only subclasses such as
+// AppBskyFeedGetPostThread.NotFoundError), so this resolves through the
+// hoisted copy its client depends on and throws. Not a declared dependency.
 import { XRPCError } from "@atproto/xrpc";
 import { registerTools, AgentProvider } from "../src/tools.js";
 import { registerPrompts } from "../src/prompts.js";
@@ -588,11 +590,13 @@ function listPager(c: ListCase, items: any[], failures: Record<number, Error> = 
 }
 
 const rateLimited = () => new XRPCError(429, "RateLimitExceeded", "Rate Limit Exceeded");
-const networkDown = () => new TypeError("fetch failed: connection reset");
+// The client wraps network errors the same way: XRPCError with status 1
+// (Unknown), which is not an HTTP status.
+const networkDown = () => XRPCError.from(new TypeError("fetch failed: connection reset"));
 
 async function testFirstPageThrowIsAnError() {
   for (const c of LIST_CASES) {
-    for (const [err, message] of [[rateLimited(), /Rate Limit Exceeded/], [networkDown(), /connection reset/]] as const) {
+    for (const [err, message] of [[rateLimited(), /Rate Limit Exceeded \(HTTP 429\)/], [networkDown(), /connection reset(?! \(HTTP)/]] as const) {
       const items = Array.from({ length: 50 }, (_, i) => c.item(i));
       const { client, close } = await harness(() => c.agent(listPager(c, items, { 0: err })) as Agent);
       try {
@@ -608,7 +612,7 @@ async function testFirstPageThrowIsAnError() {
 
 async function testLaterPageThrowKeepsWhatWasFetched() {
   for (const c of LIST_CASES) {
-    for (const [err, message] of [[rateLimited(), /Rate Limit Exceeded/], [networkDown(), /connection reset/]] as const) {
+    for (const [err, message, status] of [[rateLimited(), /Rate Limit Exceeded/, true], [networkDown(), /connection reset/, false]] as const) {
       const items = Array.from({ length: 300 }, (_, i) => c.item(i));
       const { client, close } = await harness(() => c.agent(listPager(c, items, { 1: err })) as Agent);
       try {
@@ -618,6 +622,11 @@ async function testLaterPageThrowKeepsWhatWasFetched() {
         assert.equal(nextCursorOf(text), "60", `${c.name}: cursor retries the failed page`);
         assert.match(text, /page failed to load/i, `${c.name}: says a page failed`);
         assert.match(text, message, `${c.name}: note carries the cause`);
+        if (status) {
+          assert.match(text, /\(HTTP 429\)/, `${c.name}: note carries the HTTP status`);
+        } else {
+          assert.doesNotMatch(text, /\(HTTP /, `${c.name}: a network error has no HTTP status`);
+        }
       } finally {
         await close();
       }
@@ -662,6 +671,40 @@ async function testEmptyResultWording() {
       } finally {
         await close();
       }
+    }
+  }
+}
+
+async function testHoursModeEmptyWording() {
+  // All fetched posts are older than the window.
+  const old = (n: number) => Array.from({ length: n }, (_, i) =>
+    makePost(i, new Date(NOW - 72 * HOUR - i * MINUTE).toISOString()));
+  for (const tool of POST_TOOLS) {
+    // 20 posts, no cursor: the whole list was read.
+    let h = await harness(() => makeAgentFor(tool, makePager(old(20), [])));
+    try {
+      const text = textOf(await h.client.callTool({
+        name: tool, arguments: { ...toolTarget(tool), count: 24, type: "hours", maxPages: 5 },
+      }));
+      assert.match(text, /from the last 24 hours\./, `${tool}: says no posts from the last 24 hours`);
+      assert.doesNotMatch(text, /No .*posts found/, `${tool}: no unqualified 'no posts' in hours mode`);
+      assert.doesNotMatch(text, /on the pages fetched/, `${tool}: whole list read`);
+      assert.doesNotMatch(text, /later pages/, `${tool}: no later pages without a cursor`);
+    } finally {
+      await h.close();
+    }
+
+    // 450 posts: stops after page 1 with a cursor left.
+    h = await harness(() => makeAgentFor(tool, makePager(old(450), [])));
+    try {
+      const text = textOf(await h.client.callTool({
+        name: tool, arguments: { ...toolTarget(tool), count: 24, type: "hours", maxPages: 5 },
+      }));
+      assert.match(text, /from the last 24 hours on the pages fetched\./, `${tool}: qualified`);
+      assert.match(text, /later pages/, `${tool}: cursor left, later pages mentioned`);
+      assert.equal(nextCursorOf(text), "100");
+    } finally {
+      await h.close();
     }
   }
 }
@@ -870,6 +913,7 @@ async function main() {
     ["paginated tools: a thrown later page keeps what was fetched", testLaterPageThrowKeepsWhatWasFetched],
     ["paginated tools: absolute 'none' only for a whole, empty list", testEmptyResultWording],
     ["hours mode: posts with no readable time are shown", testHoursModeShowsPostsWithUnknownTime],
+    ["hours mode: empty result says 'from the last N hours'", testHoursModeEmptyWording],
     ["get-followers: empty page keeps its cursor", testFollowersEmptyPageKeepsCursor],
     ["get-trends: current API shape prints no undefined fields", testTrendsCurrentShape],
     ["get-trends: legacy fields shown only when valid", testTrendsLegacyFieldsStillShown],

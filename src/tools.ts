@@ -153,7 +153,17 @@ async function fetchFeedPages(
 function feedPagesResponse(
   result: FeedPagesResult,
   requestedCursor: string | undefined,
-  labels: { entity: string; more: string; empty: string; emptyPartial: string; hours?: number },
+  labels: {
+    entity: string;
+    more: string;
+    /** Posts mode: the whole list was read and was empty. */
+    empty: string;
+    /** Posts mode: nothing on the pages fetched, but the list was not read whole. */
+    emptyPartial: string;
+    /** Hours mode: what had no posts, e.g. "timeline posts" or "posts by @x". */
+    hoursNoun: string;
+    hours?: number;
+  },
 ): McpErrorResponse | McpSuccessResponse {
   if (result.failedError !== undefined && result.pagesFetched === 0) {
     return mcpErrorResponse(`Error fetching ${labels.entity} posts: ${result.failedError}`);
@@ -165,16 +175,20 @@ function feedPagesResponse(
     notes.push(failedPageNote(result.failedError, "the posts fetched"));
   }
   if (result.stoppedOutsideWindow && labels.hours !== undefined) {
-    notes.push(`Stopped paging: the last page fetched had no posts from the last ${labels.hours} hours, and later pages are usually older still.`);
+    // Without a cursor there are no later pages to talk about.
+    if (result.nextCursor) {
+      notes.push(`Stopped paging: the last page fetched had no posts from the last ${labels.hours} hours, and later pages are usually older still.`);
+    }
   } else if (result.nextCursor && result.posts.length > 0) {
     notes.push(labels.more);
   }
   const notesText = notes.map(note => `\n\n${note}`).join("");
 
   if (result.posts.length === 0) {
-    const empty = sawWholeList(requestedCursor, result.nextCursor, result.failedError)
-      ? labels.empty
-      : labels.emptyPartial;
+    const whole = sawWholeList(requestedCursor, result.nextCursor, result.failedError);
+    const empty = labels.hours !== undefined
+      ? `No ${labels.hoursNoun} from the last ${labels.hours} hours${whole ? "" : " on the pages fetched"}.`
+      : whole ? labels.empty : labels.emptyPartial;
     return mcpSuccessResponse(`${empty}${notesText}\n\n${paginationText}`);
   }
 
@@ -239,6 +253,7 @@ export function registerTools(server: McpServer, getAgent: AgentProvider): void 
           more: "More timeline posts are available.",
           empty: "No timeline posts found.",
           emptyPartial: "No timeline posts on the pages fetched.",
+          hoursNoun: "timeline posts",
           hours: type === "hours" ? count : undefined,
         });
 
@@ -1178,6 +1193,7 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
           more: "More feed posts are available.",
           empty: `No posts found in the feed: ${feed}`,
           emptyPartial: `No posts on the pages fetched from the feed: ${feed}`,
+          hoursNoun: `posts in the feed ${feed}`,
           hours: type === "hours" ? count : undefined,
         });
       } catch (error) {
@@ -1221,6 +1237,7 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
           more: "More list posts are available.",
           empty: "No posts found from the list.",
           emptyPartial: "No posts on the pages fetched from the list.",
+          hoursNoun: "posts in the list",
           hours: type === "hours" ? count : undefined,
         });
       } catch (error) {
@@ -1277,6 +1294,7 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
             more: "More posts are available.",
             empty: `No posts found from @${user}.`,
             emptyPartial: `No posts from @${user} on the pages fetched.`,
+            hoursNoun: `posts by @${user}`,
             hours: type === "hours" ? count : undefined,
           });
         } catch (profileError) {
