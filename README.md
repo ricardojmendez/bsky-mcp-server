@@ -26,7 +26,7 @@ Here's the current list of tools provided:
 - **get-follows**: returns the set of users an account follows
 - **get-followers**: returns the set of users who follow an account
 - **get-liked-posts**: returns recent posts liked by the authenticated user
-- **get-trends**: returns current trending topics on Bluesky with post counts
+- **get-trends**: returns current trending topics on Bluesky, with descriptions and feed links
 - **get-post-thread**: returns a full conversation thread for a specific post, showing all replies and context
 - **convert-url-to-uri**: converts a Bluesky web URL to an AT URI format that can be used with other tools
 - **search-posts**: returns posts for a given query. can specify top or latest
@@ -97,7 +97,7 @@ You can test the bluesky tools directly without connecting to an LLM via the ama
 bunx @modelcontextprotocol/inspector bun src/index.ts
 ```
 
-Navigate to the local URL provided in your terminal, and then set your BLUESKY_IDENTIFIER, BLUESKY_APP_PASSWORD, and BLUESKY_SERVICE_URL environment variables from the panel on the left. Try the get-timeline tool to see the most recent posts from your home timeline. 
+Navigate to the local URL provided in your terminal, and then set your BLUESKY_IDENTIFIER, BLUESKY_APP_PASSWORD, and BLUESKY_SERVICE_URL environment variables from the panel on the left. Try the get-timeline-posts tool to see the most recent posts from your home timeline. 
 
 ## MCP Client Configuration 
 

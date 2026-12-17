@@ -7,9 +7,12 @@ import {
   getFeedNameFromId,
   validateUri,
   convertBskyUrlToAtUri,
+  parsePostUri,
   extractFirstUrl,
   mcpErrorResponse,
   mcpSuccessResponse,
+  McpErrorResponse,
+  McpSuccessResponse,
 } from './utils.js';
 import { preprocessPosts, formatPostThread } from "./llm-preprocessor.js";
 import { resourcesList } from './resources.js';
@@ -18,6 +21,179 @@ import { fetchLinkMetadata, uploadThumbnail } from './link-preview.js';
 function formatPaginationInfo(requestedCursor: string | undefined, nextCursor: string | undefined): string {
   const hasMore = Boolean(nextCursor);
   return `Pagination:\nRequested Cursor: ${requestedCursor || 'none'}\nNext Cursor: ${nextCursor || 'none'}\nHas More: ${hasMore ? 'true' : 'false'}`;
+}
+
+const MAX_PAGE_LIMIT = 100; // XRPC list endpoints reject limit > 100
+const MAX_TOTAL_POSTS = 500; // Safety limit to prevent excessive API calls
+
+/**
+ * The client (@atproto/xrpc) throws on any failed request (an XRPCError
+ * for HTTP errors, wrapping network errors too) and returns only
+ * successes, so a failed page is a thrown fetch.
+ */
+type PageFetchResult<T> = { ok: true; data: T } | { ok: false; error: string };
+
+function describeFetchError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const status = (error as { status?: unknown })?.status;
+  return typeof status === 'number' && status >= 100 ? `${message} (HTTP ${status})` : message;
+}
+
+/** Run one page fetch, catching only its failure, never later rendering. */
+async function tryFetchPage<T>(fetch: () => Promise<{ data: T }>): Promise<PageFetchResult<T>> {
+  try {
+    return { ok: true, data: (await fetch()).data };
+  } catch (error) {
+    return { ok: false, error: describeFetchError(error) };
+  }
+}
+
+function failedPageNote(error: string, what = "what was fetched"): string {
+  return `A page failed to load (${error}); showing ${what} before it. The next cursor retries that page.`;
+}
+
+/**
+ * An absolute "there are none" is only true when the whole list was read:
+ * started from the beginning, no cursor left and no page failed.
+ */
+function sawWholeList(requestedCursor: string | undefined, nextCursor: string | undefined, failedError: string | undefined): boolean {
+  return !requestedCursor && !nextCursor && failedError === undefined;
+}
+
+type FeedPageFetcher = (limit: number, cursor: string | undefined) =>
+  Promise<{ data: { feed: any[]; cursor?: string } }>;
+
+interface FeedPagesResult {
+  posts: any[];
+  /** The API's cursor after the last page shown; undefined when the API gave none. */
+  nextCursor: string | undefined;
+  /** Hours mode only: auto-fetching stopped at a page with nothing in the window. */
+  stoppedOutsideWindow: boolean;
+  /** Why a page failed to load after `pagesFetched` good ones; nextCursor retries it. */
+  failedError: string | undefined;
+  pagesFetched: number;
+}
+
+/**
+ * When a feed item entered the feed. For a repost that is when it was
+ * reposted, not when the original post was written.
+ */
+function feedItemTime(item: any): number | undefined {
+  const reason = item?.reason;
+  const stamp = reason?.$type === 'app.bsky.feed.defs#reasonRepost' && typeof reason.indexedAt === 'string'
+    ? reason.indexedAt
+    : item?.post?.record?.createdAt;
+  if (typeof stamp !== 'string') return undefined;
+  const time = new Date(stamp).getTime();
+  return Number.isNaN(time) ? undefined : time;
+}
+
+/**
+ * Fetch feed pages for the post tools so that following the returned cursor
+ * never skips a post that was fetched but not shown. Every page fetched is
+ * shown whole: count mode asks for at most the posts still wanted, and if
+ * the server returns more anyway they are shown rather than dropped.
+ *
+ * Hours mode drops posts known to be older than the window on purpose; a
+ * post with no readable time is shown. Feeds are not reliably chronological
+ * (backdated posts, custom feeds), so one old post proves nothing:
+ * auto-fetching stops only after a non-empty page whose every item has a
+ * known time older than the window. Even then the API's cursor is
+ * returned, since later pages may still hold newer posts.
+ *
+ * A page that fails to load ends the loop with the cursor that retries it.
+ */
+async function fetchFeedPages(
+  fetchPage: FeedPageFetcher,
+  opts: { count: number; type: "posts" | "hours"; cursor: string | undefined; maxPages: number },
+): Promise<FeedPagesResult> {
+  const useHoursLimit = opts.type === "hours";
+  const cutoff = Date.now() - opts.count * 60 * 60 * 1000;
+  const posts: any[] = [];
+  let nextCursor = opts.cursor;
+  let pagesFetched = 0;
+  let stoppedOutsideWindow = false;
+  let failedError: string | undefined;
+
+  while (pagesFetched < opts.maxPages && posts.length < MAX_TOTAL_POSTS) {
+    const limit = useHoursLimit
+      ? MAX_PAGE_LIMIT
+      : Math.min(MAX_PAGE_LIMIT, opts.count - posts.length);
+    const page = await tryFetchPage(() => fetchPage(limit, nextCursor));
+    if (!page.ok) {
+      failedError = page.error;
+      break; // nextCursor still resumes after the last page shown
+    }
+
+    const feed = page.data.feed;
+    nextCursor = page.data.cursor;
+    pagesFetched++;
+
+    if (useHoursLimit) {
+      const times = feed.map(feedItemTime);
+      feed.forEach((item, i) => {
+        const time = times[i];
+        if (time === undefined || time >= cutoff) posts.push(item);
+      });
+      stoppedOutsideWindow = feed.length > 0 &&
+        times.every(time => time !== undefined && time < cutoff);
+      if (stoppedOutsideWindow) break;
+    } else {
+      posts.push(...feed);
+    }
+
+    if (!nextCursor) break;
+    if (!useHoursLimit && posts.length >= opts.count) break;
+  }
+
+  return { posts, nextCursor, stoppedOutsideWindow, failedError, pagesFetched };
+}
+
+/** Shared response for the post tools that use fetchFeedPages. */
+function feedPagesResponse(
+  result: FeedPagesResult,
+  requestedCursor: string | undefined,
+  labels: {
+    entity: string;
+    more: string;
+    /** Posts mode: the whole list was read and was empty. */
+    empty: string;
+    /** Posts mode: nothing on the pages fetched, but the list was not read whole. */
+    emptyPartial: string;
+    /** Hours mode: what had no posts, e.g. "timeline posts" or "posts by @x". */
+    hoursNoun: string;
+    hours?: number;
+  },
+): McpErrorResponse | McpSuccessResponse {
+  if (result.failedError !== undefined && result.pagesFetched === 0) {
+    return mcpErrorResponse(`Error fetching ${labels.entity} posts: ${result.failedError}`);
+  }
+
+  const paginationText = formatPaginationInfo(requestedCursor, result.nextCursor);
+  const notes: string[] = [];
+  if (result.failedError !== undefined) {
+    notes.push(failedPageNote(result.failedError, "the posts fetched"));
+  }
+  if (result.stoppedOutsideWindow && labels.hours !== undefined) {
+    // Without a cursor there are no later pages to talk about.
+    if (result.nextCursor) {
+      notes.push(`Stopped paging: the last page fetched had no posts from the last ${labels.hours} hours, and later pages are usually older still.`);
+    }
+  } else if (result.nextCursor && result.posts.length > 0) {
+    notes.push(labels.more);
+  }
+  const notesText = notes.map(note => `\n\n${note}`).join("");
+
+  if (result.posts.length === 0) {
+    const whole = sawWholeList(requestedCursor, result.nextCursor, result.failedError);
+    const empty = labels.hours !== undefined
+      ? `No ${labels.hoursNoun} from the last ${labels.hours} hours${whole ? "" : " on the pages fetched"}.`
+      : whole ? labels.empty : labels.emptyPartial;
+    return mcpSuccessResponse(`${empty}${notesText}\n\n${paginationText}`);
+  }
+
+  const summaryText = `${formatSummaryText(result.posts.length, labels.entity)}${notesText}\n\n${paginationText}`;
+  return mcpSuccessResponse(`${summaryText}\n\n${preprocessPosts(result.posts)}`);
 }
 
 export type AgentProvider = () => Agent | null;
@@ -67,89 +243,19 @@ export function registerTools(server: McpServer, getAgent: AgentProvider): void 
           return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
         }
 
-        const MAX_TOTAL_POSTS = 500; // Safety limit to prevent excessive API calls
+        const result = await fetchFeedPages(
+          (limit, cursor) => agent.getTimeline({ limit, cursor }),
+          { count, type, cursor: paginationCursor, maxPages },
+        );
 
-        let allPosts: any[] = [];
-        let nextCursor: string | undefined = paginationCursor;
-        let shouldContinueFetching = true;
-        let pagesFetched = 0;
-
-        // Set up time-based or count-based fetching
-        const useHoursLimit = type === "hours";
-        const targetHours = count;
-        const targetDate = new Date(Date.now() - targetHours * 60 * 60 * 1000);
-
-        while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS && pagesFetched < maxPages) {
-          // Calculate how many posts to fetch in this batch
-          const batchLimit = 100;
-
-          const response = await agent.getTimeline({
-            limit: batchLimit,
-            cursor: nextCursor
-          });
-
-          if (!response.success) {
-            break;
-          }
-
-          const { feed, cursor } = response.data;
-
-          // Filter posts based on time window if using hours limit
-          let filteredFeed = feed;
-          if (useHoursLimit) {
-            filteredFeed = feed.filter(post => {
-              const createdAt = post?.post?.record?.createdAt;
-              if (!createdAt || typeof createdAt !== 'string') return false;
-              const postDate = new Date(createdAt);
-              return postDate >= targetDate;
-            });
-          }
-
-          // Add the filtered posts to our collection
-          allPosts = allPosts.concat(filteredFeed);
-
-          // Update cursor for the next batch
-          nextCursor = cursor;
-          pagesFetched++;
-
-          // Check if we should continue fetching based on the mode
-          if (useHoursLimit) {
-            // Check if we've reached posts older than our target date
-            const oldestPost = feed[feed.length - 1];
-            if (oldestPost?.post?.record?.createdAt && typeof oldestPost.post.record.createdAt === 'string') {
-              const postDate = new Date(oldestPost.post.record.createdAt);
-              if (postDate < targetDate) {
-                shouldContinueFetching = false;
-              }
-            }
-          } else {
-            // If we're using count-based fetching, stop when we have enough posts
-            shouldContinueFetching = allPosts.length < count;
-          }
-
-          // Stop if we don't have a cursor for the next page
-          if (!cursor) {
-            shouldContinueFetching = false;
-          }
-        }
-
-        // If we're using count-based fetching, limit the posts to the requested count
-        const finalPosts = !useHoursLimit
-          ? allPosts.slice(0, count)
-          : allPosts;
-        const hasMoreAvailable = Boolean(nextCursor);
-
-        if (finalPosts.length === 0) {
-          return mcpSuccessResponse("Your timeline is empty.");
-        }
-
-        // Format the posts
-        const timelineData = preprocessPosts(finalPosts);
-
-        const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
-        const summaryText = `${formatSummaryText(finalPosts.length, "timeline")}${hasMoreAvailable ? "\n\nMore timeline posts are available." : ""}\n\n${paginationText}`;
-
-        return mcpSuccessResponse(`${summaryText}\n\n${timelineData}`);
+        return feedPagesResponse(result, paginationCursor, {
+          entity: "timeline",
+          more: "More timeline posts are available.",
+          empty: "No timeline posts found.",
+          emptyPartial: "No timeline posts on the pages fetched.",
+          hoursNoun: "timeline posts",
+          hours: type === "hours" ? count : undefined,
+        });
 
       } catch (error) {
         return mcpErrorResponse(`Error fetching timeline: ${error instanceof Error ? error.message : String(error)}`);
@@ -186,21 +292,26 @@ export function registerTools(server: McpServer, getAgent: AgentProvider): void 
         let nextCursor: string | undefined = paginationCursor;
         let shouldContinueFetching = true;
         let pagesFetched = 0;
+        let failedError: string | undefined;
 
         while (shouldContinueFetching && allNotifications.length < MAX_NOTIFICATIONS && pagesFetched < maxPages) {
           const batchLimit = Math.min(100, limit - allNotifications.length);
 
-          const response = await agent.app.bsky.notification.listNotifications({
+          const page = await tryFetchPage(() => agent.app.bsky.notification.listNotifications({
             limit: batchLimit,
             cursor: nextCursor,
             reasons: reasons
-          });
+          }));
 
-          if (!response.success) {
-            break;
+          if (!page.ok) {
+            if (pagesFetched === 0) {
+              return mcpErrorResponse(`Error fetching notifications: ${page.error}`);
+            }
+            failedError = page.error;
+            break; // nextCursor still resumes after the last page shown
           }
 
-          const { notifications, cursor } = response.data;
+          const { notifications, cursor } = page.data;
           allNotifications = allNotifications.concat(notifications);
           nextCursor = cursor;
           pagesFetched++;
@@ -209,17 +320,22 @@ export function registerTools(server: McpServer, getAgent: AgentProvider): void 
           shouldContinueFetching = allNotifications.length < limit && !!cursor;
         }
 
-        // Limit to requested count
-        const finalNotifications = allNotifications.slice(0, limit);
+        // Show every notification fetched, even if the server returned more
+        // than asked: dropping any would make the next cursor skip them.
+        const finalNotifications = allNotifications;
         const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
+        const failedText = failedError !== undefined ? `\n\n${failedPageNote(failedError)}` : '';
 
         if (finalNotifications.length === 0) {
           const filterDesc = reasons ? ` with filter: ${reasons.join(', ')}` : '';
-          return mcpSuccessResponse(`No notifications found${filterDesc}.\n\n${paginationText}`);
+          const message = sawWholeList(paginationCursor, nextCursor, failedError)
+            ? `No notifications found${filterDesc}.`
+            : `No notifications${filterDesc} on the pages fetched.`;
+          return mcpSuccessResponse(`${message}${failedText}\n\n${paginationText}`);
         }
 
         // Format notifications output
-        let output = `Retrieved ${finalNotifications.length} notification(s).${nextCursor ? ' More notifications are available.' : ''}\n\n${paginationText}\n\n`;
+        let output = `Retrieved ${finalNotifications.length} notification(s).${nextCursor ? ' More notifications are available.' : ''}${failedText}\n\n${paginationText}\n\n`;
 
         for (const notif of finalNotifications) {
           const displayName = notif.author.displayName || notif.author.handle;
@@ -436,7 +552,7 @@ ${profile.labels?.length ? `Labels: ${profile.labels.map((l: any) => l.val).join
     "get-post-thread",
     "Get a full conversation thread for a specific post, showing replies and context",
     {
-      uri: z.string().describe("URI of the post to fetch the thread for (e.g., at://did:plc:abcdef/app.bsky.feed.post/123)"),
+      uri: z.string().describe("AT URI of the post to fetch the thread for: at://<did>/app.bsky.feed.post/<rkey>, with any DID method (e.g., at://did:plc:abcdef/app.bsky.feed.post/123). Use convert-url-to-uri for a bsky.app URL."),
     },
     async ({ uri }) => {
       const agent = getAgent();
@@ -445,13 +561,13 @@ ${profile.labels?.length ? `Labels: ${profile.labels.map((l: any) => l.val).join
       }
 
       try {
-        // Validate the URI format
-        if (!uri.startsWith('at://did:plc:') || !uri.includes('/app.bsky.feed.post/')) {
-          return mcpErrorResponse("Invalid post URI format. Expected format: at://did:plc:abcdef/app.bsky.feed.post/123");
+        // Validate the URI format. Authors may use any DID method.
+        if (!parsePostUri(uri)) {
+          return mcpErrorResponse("Invalid post URI format. Expected format: at://<did>/app.bsky.feed.post/<rkey>, with any DID method (e.g., at://did:plc:abcdef/app.bsky.feed.post/123 or at://did:web:example.com/app.bsky.feed.post/123)");
         }
 
         const response = await agent.app.bsky.feed.getPostThread({
-          uri,
+          uri: uri.trim(),
           depth: 100,
           parentHeight: 100
         });
@@ -474,7 +590,7 @@ ${profile.labels?.length ? `Labels: ${profile.labels.map((l: any) => l.val).join
     "convert-url-to-uri",
     "Convert a Bluesky web URL to an AT URI format that can be used with other tools",
     {
-      url: z.string().describe("Bluesky post URL to convert (e.g., https://bsky.app/profile/username.bsky.social/post/postid)")
+      url: z.string().describe("Bluesky post URL to convert (e.g., https://bsky.app/profile/username.bsky.social/post/postid). The profile part may be a handle or a DID.")
     },
     async ({ url }) => {
       const agent = getAgent();
@@ -619,6 +735,7 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
         let allLikes: any[] = [];
         let nextCursor: string | undefined = paginationCursor;
         let batchCount = 0;
+        let failedError: string | undefined;
         const effectiveMaxPages = Math.min(MAX_BATCHES, maxPages);
 
         // Loop to fetch likes with pagination
@@ -627,21 +744,22 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
           const batchLimit = Math.min(MAX_BATCH_SIZE, limit - allLikes.length);
 
           // Make the API call with cursor if we have one
-          const response = await currentAgent.app.bsky.feed.getActorLikes({
+          const page = await tryFetchPage(() => currentAgent.app.bsky.feed.getActorLikes({
             actor: authenticatedUser,
             limit: batchLimit,
             cursor: nextCursor || undefined
-          });
+          }));
 
-          if (!response.success) {
-            // If we've already fetched some likes, return those
-            if (allLikes.length > 0) {
-              break;
+          if (!page.ok) {
+            if (batchCount === 0) {
+              return mcpErrorResponse(`Error fetching likes: ${page.error}`);
             }
-            return mcpErrorResponse(`Failed to fetch your likes.`);
+            // After a good page, show what was fetched; the cursor retries this one.
+            failedError = page.error;
+            break;
           }
 
-          const { feed, cursor } = response.data;
+          const { feed, cursor } = page.data;
 
           // Add the fetched likes to our collection
           allLikes = allLikes.concat(feed);
@@ -656,8 +774,13 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
           }
         }
 
+        const failedText = failedError !== undefined ? `\n\n${failedPageNote(failedError)}` : "";
+
         if (allLikes.length === 0) {
-          return mcpSuccessResponse(`You haven't liked any posts.\n\n${formatPaginationInfo(paginationCursor, nextCursor)}`);
+          const message = sawWholeList(paginationCursor, nextCursor, failedError)
+            ? "You haven't liked any posts."
+            : "No liked posts on the pages fetched.";
+          return mcpSuccessResponse(`${message}${failedText}\n\n${formatPaginationInfo(paginationCursor, nextCursor)}`);
         }
 
         // Format the likes list using preprocessPosts
@@ -666,7 +789,7 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
         const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
 
         // Create a summary
-        const summaryText = `${formatSummaryText(allLikes.length, "liked posts")}${hasMoreAvailable ? "\n\nMore liked posts are available." : ""}\n\n${paginationText}`;
+        const summaryText = `${formatSummaryText(allLikes.length, "liked posts")}${hasMoreAvailable ? "\n\nMore liked posts are available." : ""}${failedText}\n\n${paginationText}`;
 
         return mcpSuccessResponse(`${summaryText}\n\n${formattedLikes}`);
 
@@ -681,7 +804,7 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
     "Get current trending topics on Bluesky",
     {
       limit: z.number().min(1).max(50).default(10).describe("Number of trending topics to fetch (1-50)"),
-      includeSuggested: z.boolean().default(false).describe("Whether to include suggested topics in addition to trending topics"),
+      includeSuggested: z.boolean().default(false).describe("Whether to include suggested topics in addition to trending topics. Suggested topics are always shown when nothing is trending."),
     },
     async ({ limit, includeSuggested }) => {
       const agent = getAgent();
@@ -699,35 +822,50 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
           return mcpErrorResponse("Failed to fetch trending topics.");
         }
 
-        const { topics, suggested } = response.data;
+        const trending: any[] = Array.isArray(response.data.topics) ? response.data.topics : [];
+        const suggested: any[] = Array.isArray(response.data.suggested) ? response.data.suggested : [];
 
-        if (!topics || topics.length === 0) {
+        if (trending.length === 0 && suggested.length === 0) {
           return mcpSuccessResponse("No trending topics found at this time.");
         }
 
-        // Format trending topics
-        const formattedTopics = topics.map((topic: any, index: number) => {
-          const startTime = new Date(topic.startTime).toLocaleString();
-          return `#${index + 1}: ${topic.topic}
-Post Count: ${topic.postCount} posts
-Started Trending: ${startTime}
-Feed Link: https://bsky.app${topic.link}
----`;
-        }).join("\n\n");
+        // This endpoint is unspecced and its fields change: postCount and
+        // startTime are no longer returned. Print only what is present.
+        const formatTopic = (topic: any, index: number): string => {
+          const lines = [`#${index + 1}: ${topic.displayName || topic.topic}`];
+          if (typeof topic.description === 'string' && topic.description) {
+            lines.push(`Description: ${topic.description}`);
+          }
+          if (typeof topic.postCount === 'number') {
+            lines.push(`Post Count: ${topic.postCount} posts`);
+          }
+          if (topic.startTime) {
+            const started = new Date(topic.startTime);
+            if (!Number.isNaN(started.getTime())) {
+              lines.push(`Started Trending: ${started.toLocaleString()}`);
+            }
+          }
+          if (typeof topic.link === 'string' && topic.link) {
+            const link = /^https?:\/\//.test(topic.link) ? topic.link : `https://bsky.app${topic.link}`;
+            lines.push(`Feed Link: ${link}`);
+          }
+          lines.push('---');
+          return lines.join("\n");
+        };
 
-        // Format suggested topics if requested
-        let suggestedContent = "";
-        if (includeSuggested && suggested && suggested.length > 0) {
-          const formattedSuggested = suggested.map((topic: any, index: number) => {
-            return `#${index + 1}: ${topic.topic}
-Feed Link: https://bsky.app${topic.link}
----`;
-          }).join("\n\n");
-
-          suggestedContent = `\n\n## Suggested Topics for Exploration\n\n${formattedSuggested}`;
+        const sections: string[] = [];
+        if (trending.length > 0) {
+          sections.push(`## Current Trending Topics on Bluesky\n\n${trending.map(formatTopic).join("\n\n")}`);
+        }
+        // Without trending topics, show the suggested ones rather than nothing.
+        if (suggested.length > 0 && (includeSuggested || trending.length === 0)) {
+          const heading = trending.length === 0
+            ? "## Suggested Topics on Bluesky\n\nNo topics are trending right now; these are suggested instead."
+            : "## Suggested Topics for Exploration";
+          sections.push(`${heading}\n\n${suggested.map(formatTopic).join("\n\n")}`);
         }
 
-        return mcpSuccessResponse(`## Current Trending Topics on Bluesky\n\n${formattedTopics}${suggestedContent}`);
+        return mcpSuccessResponse(sections.join("\n\n"));
       } catch (error) {
         return mcpErrorResponse(`Error fetching trending topics: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -1045,92 +1183,19 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
           return mcpErrorResponse(`Invalid feed URI or feed not found: ${feed}.`);
         }
 
-        const MAX_TOTAL_POSTS = 500; // Safety limit to prevent excessive API calls
+        const result = await fetchFeedPages(
+          (limit, cursor) => currentAgent.app.bsky.feed.getFeed({ feed, limit, cursor }),
+          { count, type, cursor: paginationCursor, maxPages },
+        );
 
-        let allPosts: any[] = [];
-        let nextCursor: string | undefined = paginationCursor;
-        let shouldContinueFetching = true;
-        let pagesFetched = 0;
-
-        // Set up time-based or count-based fetching
-        const useHoursLimit = type === "hours";
-        const targetHours = count;
-        const targetDate = new Date(Date.now() - targetHours * 60 * 60 * 1000);
-
-        while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS && pagesFetched < maxPages) {
-          // Calculate how many posts to fetch in this batch
-          const batchLimit = 100;
-
-          const response = await currentAgent.app.bsky.feed.getFeed({
-            feed,
-            limit: batchLimit,
-            cursor: nextCursor
-          });
-
-          if (!response.success) {
-            break;
-          }
-
-          const { feed: feedPosts, cursor } = response.data;
-
-          // Filter posts based on time window if using hours limit
-          let filteredFeed = feedPosts;
-          if (useHoursLimit) {
-            filteredFeed = feedPosts.filter(post => {
-              const createdAt = post?.post?.record?.createdAt;
-              if (!createdAt || typeof createdAt !== 'string') return false;
-              const postDate = new Date(createdAt);
-              return postDate >= targetDate;
-            });
-          }
-
-          // Add the filtered posts to our collection
-          allPosts = allPosts.concat(filteredFeed);
-
-          // Update cursor for the next batch
-          nextCursor = cursor;
-          pagesFetched++;
-
-          // Check if we should continue fetching based on the mode
-          if (useHoursLimit) {
-            // Check if we've reached posts older than our target date
-            const oldestPost = feedPosts[feedPosts.length - 1];
-            if (oldestPost?.post?.record?.createdAt && typeof oldestPost.post.record.createdAt === 'string') {
-              const postDate = new Date(oldestPost.post.record.createdAt);
-              if (postDate < targetDate) {
-                shouldContinueFetching = false;
-              }
-            }
-          } else {
-            // If we're using count-based fetching, stop when we have enough posts
-            shouldContinueFetching = allPosts.length < count;
-          }
-
-          // Stop if we don't have a cursor for the next page
-          if (!cursor) {
-            shouldContinueFetching = false;
-          }
-        }
-
-        // If we're using count-based fetching, limit the posts to the requested count
-        const finalPosts = !useHoursLimit
-          ? allPosts.slice(0, count)
-          : allPosts;
-        const hasMoreAvailable = Boolean(nextCursor);
-        const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
-
-        // If no posts were found after filtering
-        if (finalPosts.length === 0) {
-          return mcpSuccessResponse(`No posts found in the feed: ${feed}`);
-        }
-
-        // Format the posts
-        const formattedPosts = preprocessPosts(finalPosts);
-
-        // Add summary information
-        const summaryText = `${formatSummaryText(finalPosts.length, "feed")}${hasMoreAvailable ? "\n\nMore feed posts are available." : ""}\n\n${paginationText}`;
-
-        return mcpSuccessResponse(`${summaryText}\n\n${formattedPosts}`);
+        return feedPagesResponse(result, paginationCursor, {
+          entity: "feed",
+          more: "More feed posts are available.",
+          empty: `No posts found in the feed: ${feed}`,
+          emptyPartial: `No posts on the pages fetched from the feed: ${feed}`,
+          hoursNoun: `posts in the feed ${feed}`,
+          hours: type === "hours" ? count : undefined,
+        });
       } catch (error) {
         return mcpErrorResponse(`Error fetching posts: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -1162,92 +1227,19 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
           return mcpErrorResponse(`Invalid list URI or list not found: ${list}.`);
         }
 
-        const MAX_TOTAL_POSTS = 500; // Safety limit to prevent excessive API calls
+        const result = await fetchFeedPages(
+          (limit, cursor) => currentAgent.app.bsky.feed.getListFeed({ list, limit, cursor }),
+          { count, type, cursor: paginationCursor, maxPages },
+        );
 
-        let allPosts: any[] = [];
-        let nextCursor: string | undefined = paginationCursor;
-        let shouldContinueFetching = true;
-        let pagesFetched = 0;
-
-        // Set up time-based or count-based fetching
-        const useHoursLimit = type === "hours";
-        const targetHours = count;
-        const targetDate = new Date(Date.now() - targetHours * 60 * 60 * 1000);
-
-        while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS && pagesFetched < maxPages) {
-          // Calculate how many posts to fetch in this batch
-          const batchLimit = 100;
-
-          const response = await currentAgent.app.bsky.feed.getListFeed({
-            list,
-            limit: batchLimit,
-            cursor: nextCursor
-          });
-
-          if (!response.success) {
-            break;
-          }
-
-          const { feed, cursor } = response.data;
-
-          // Filter posts based on time window if using hours limit
-          let filteredFeed = feed;
-          if (useHoursLimit) {
-            filteredFeed = feed.filter(post => {
-              const createdAt = post?.post?.record?.createdAt;
-              if (!createdAt || typeof createdAt !== 'string') return false;
-              const postDate = new Date(createdAt);
-              return postDate >= targetDate;
-            });
-          }
-
-          // Add the filtered posts to our collection
-          allPosts = allPosts.concat(filteredFeed);
-
-          // Update cursor for the next batch
-          nextCursor = cursor;
-          pagesFetched++;
-
-          // Check if we should continue fetching based on the mode
-          if (useHoursLimit) {
-            // Check if we've reached posts older than our target date
-            const oldestPost = feed[feed.length - 1];
-            if (oldestPost?.post?.record?.createdAt && typeof oldestPost.post.record.createdAt === 'string') {
-              const postDate = new Date(oldestPost.post.record.createdAt);
-              if (postDate < targetDate) {
-                shouldContinueFetching = false;
-              }
-            }
-          } else {
-            // If we're using count-based fetching, stop when we have enough posts
-            shouldContinueFetching = allPosts.length < count;
-          }
-
-          // Stop if we don't have a cursor for the next page
-          if (!cursor) {
-            shouldContinueFetching = false;
-          }
-        }
-
-        // If we're using count-based fetching, limit the posts to the requested count
-        const finalPosts = !useHoursLimit
-          ? allPosts.slice(0, count)
-          : allPosts;
-        const hasMoreAvailable = Boolean(nextCursor);
-        const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
-
-        // If no posts were found after filtering
-        if (finalPosts.length === 0) {
-          return mcpSuccessResponse(`No posts found from the list.`);
-        }
-
-        // Format the posts
-        const formattedPosts = preprocessPosts(finalPosts);
-
-        // Add summary information
-        const summaryText = `${formatSummaryText(finalPosts.length, "list")}${hasMoreAvailable ? "\n\nMore list posts are available." : ""}\n\n${paginationText}`;
-
-        return mcpSuccessResponse(`${summaryText}\n\n${formattedPosts}`);
+        return feedPagesResponse(result, paginationCursor, {
+          entity: "list",
+          more: "More list posts are available.",
+          empty: "No posts found from the list.",
+          emptyPartial: "No posts on the pages fetched from the list.",
+          hoursNoun: "posts in the list",
+          hours: type === "hours" ? count : undefined,
+        });
       } catch (error) {
         return mcpErrorResponse(`Error fetching list posts: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -1287,94 +1279,24 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
             return mcpErrorResponse(`User not found: ${user}`);
           }
 
-          const MAX_TOTAL_POSTS = 500; // Safety limit to prevent excessive API calls
-
-          let allPosts: any[] = [];
-          let nextCursor: string | undefined = paginationCursor;
-          let shouldContinueFetching = true;
-          let pagesFetched = 0;
-
-          // Set up time-based or count-based fetching
-          const useHoursLimit = type === "hours";
-          const targetHours = count;
-          const targetDate = new Date(Date.now() - targetHours * 60 * 60 * 1000);
-
-          while (shouldContinueFetching && allPosts.length < MAX_TOTAL_POSTS && pagesFetched < maxPages) {
-            // Calculate how many posts to fetch in this batch
-            const batchLimit = 100;
-
-            const response = await currentAgent.app.bsky.feed.getAuthorFeed({
+          const result = await fetchFeedPages(
+            (limit, cursor) => currentAgent.app.bsky.feed.getAuthorFeed({
               actor: profileResponse.data.did,
-              limit: batchLimit,
-              cursor: nextCursor,
-              filter: filter
-            });
+              limit,
+              cursor,
+              filter,
+            }),
+            { count, type, cursor: paginationCursor, maxPages },
+          );
 
-            if (!response.success) {
-              break;
-            }
-
-            const { feed, cursor } = response.data;
-
-            // Filter posts based on time window if using hours limit
-            let filteredFeed = feed;
-            if (useHoursLimit) {
-              filteredFeed = feed.filter(post => {
-                const createdAt = post?.post?.record?.createdAt;
-                if (!createdAt || typeof createdAt !== 'string') return false;
-                const postDate = new Date(createdAt);
-                return postDate >= targetDate;
-              });
-            }
-
-            // Add the filtered posts to our collection
-            allPosts = allPosts.concat(filteredFeed);
-
-            // Update cursor for the next batch
-            nextCursor = cursor;
-            pagesFetched++;
-
-            // Check if we should continue fetching based on the mode
-            if (useHoursLimit) {
-              // Check if we've reached posts older than our target date
-              const oldestPost = feed[feed.length - 1];
-              if (oldestPost?.post?.record?.createdAt && typeof oldestPost.post.record.createdAt === 'string') {
-                const postDate = new Date(oldestPost.post.record.createdAt);
-                if (postDate < targetDate) {
-                  shouldContinueFetching = false;
-                }
-              }
-            } else {
-              // If we're using count-based fetching, stop when we have enough posts
-              shouldContinueFetching = allPosts.length < count;
-            }
-
-            // Stop if we don't have a cursor for the next page
-            if (!cursor) {
-              shouldContinueFetching = false;
-            }
-          }
-
-          // If we're using count-based fetching, limit the posts to the requested count
-          const finalPosts = !useHoursLimit
-            ? allPosts.slice(0, count)
-            : allPosts;
-
-          const hasMoreAvailable = Boolean(nextCursor);
-          const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
-
-          // If no posts were found after filtering
-          if (finalPosts.length === 0) {
-            return mcpSuccessResponse(`No posts found from @${user}.`);
-          }
-
-          // Format the posts
-          const formattedPosts = preprocessPosts(finalPosts);
-
-          // Add summary information
-          const summaryText = `${formatSummaryText(finalPosts.length, "user")}${hasMoreAvailable ? "\n\nMore posts are available." : ""}\n\n${paginationText}`;
-
-          return mcpSuccessResponse(`${summaryText}\n\n${formattedPosts}`);
+          return feedPagesResponse(result, paginationCursor, {
+            entity: "user",
+            more: "More posts are available.",
+            empty: `No posts found from @${user}.`,
+            emptyPartial: `No posts from @${user} on the pages fetched.`,
+            hoursNoun: `posts by @${user}`,
+            hours: type === "hours" ? count : undefined,
+          });
         } catch (profileError) {
           return mcpErrorResponse(`Error retrieving user profile: ${profileError instanceof Error ? profileError.message : String(profileError)}`);
         }
@@ -1414,6 +1336,7 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
         const profileByDid = new Map<string, any>();
         let nextCursor: string | undefined = cursor;
         let pagesFetched = 0;
+        let failedError: string | undefined;
 
         while (follows.length < limit && pagesFetched < maxPages) {
           const batchLimit = Math.min(PAGE_SIZE, limit - follows.length);
@@ -1423,52 +1346,59 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
             // we need to call unfollow-user, and preserves follows of accounts
             // the AppView has filtered out (deactivated/takedown) — exactly
             // the cleanup candidates an unfollow pass wants surfaced.
-            const res = await agent.com.atproto.repo.listRecords({
+            const page = await tryFetchPage(() => agent.com.atproto.repo.listRecords({
               repo: targetDid,
               collection: 'app.bsky.graph.follow',
               limit: batchLimit,
               cursor: nextCursor,
-            });
-            if (!res.success) {
-              if (follows.length === 0) {
-                return mcpErrorResponse(`Failed to list follow records for ${user}.`);
+            }));
+            if (!page.ok) {
+              if (pagesFetched === 0) {
+                return mcpErrorResponse(`Error listing follow records for ${user}: ${page.error}`);
               }
+              failedError = page.error;
               break;
             }
-            for (const r of res.data.records) {
+            for (const r of page.data.records) {
               const subject = (r.value as { subject?: unknown })?.subject;
               if (typeof subject === 'string') {
                 follows.push({ did: subject, followUri: r.uri });
               }
             }
-            nextCursor = res.data.cursor;
+            nextCursor = page.data.cursor;
           } else {
             // Other users' graphs go through AppView — we don't host their
             // records. graph.getFollows already returns ProfileView objects;
             // capture them inline so compact rendering needs no hydration.
-            const res = await agent.app.bsky.graph.getFollows({
+            const page = await tryFetchPage(() => agent.app.bsky.graph.getFollows({
               actor: targetDid,
               limit: batchLimit,
               cursor: nextCursor,
-            });
-            if (!res.success) {
-              if (follows.length === 0) {
-                return mcpErrorResponse(`Failed to fetch follows for ${user}.`);
+            }));
+            if (!page.ok) {
+              if (pagesFetched === 0) {
+                return mcpErrorResponse(`Error fetching follows for ${user}: ${page.error}`);
               }
+              failedError = page.error;
               break;
             }
-            for (const f of res.data.follows) {
+            for (const f of page.data.follows) {
               follows.push({ did: f.did });
               profileByDid.set(f.did, f);
             }
-            nextCursor = res.data.cursor;
+            nextCursor = page.data.cursor;
           }
           pagesFetched++;
           if (!nextCursor) break;
         }
 
+        const failedText = failedError !== undefined ? `\n\n${failedPageNote(failedError)}` : "";
+
         if (follows.length === 0) {
-          return mcpSuccessResponse(`@${user} doesn't follow anyone.\n\n${formatPaginationInfo(cursor, nextCursor)}`);
+          const message = sawWholeList(cursor, nextCursor, failedError)
+            ? `@${user} doesn't follow anyone.`
+            : `No follows of @${user} on the pages fetched.`;
+          return mcpSuccessResponse(`${message}${failedText}\n\n${formatPaginationInfo(cursor, nextCursor)}`);
         }
 
         // Hydrate to ProfileViewDetailed via AppView for any DIDs we don't
@@ -1522,7 +1452,7 @@ ${p?.indexedAt ? `Indexed at: ${new Date(p.indexedAt).toLocaleString()}` : ''}
 
         const source = isSelf ? "PDS-direct" : "AppView";
         const uriHint = isSelf ? " The bracketed at:// URI on each line is the follow record; pass it to unfollow-user as followUri to remove that follow without re-resolving the DID." : "";
-        const summaryText = `Retrieved ${follows.length} users that @${user} follows (via ${source}).${uriHint}${nextCursor ? ` More pages available — pass cursor="${nextCursor}" to continue.` : ""}`;
+        const summaryText = `Retrieved ${follows.length} users that @${user} follows (via ${source}).${uriHint}${nextCursor ? ` More pages available — pass cursor="${nextCursor}" to continue.` : ""}${failedText}`;
 
         return mcpSuccessResponse(`${summaryText}\n\n${formatPaginationInfo(cursor, nextCursor)}\n\n${formattedFollows}`);
       } catch (error) {
@@ -1565,6 +1495,7 @@ ${p?.indexedAt ? `Indexed at: ${new Date(p.indexedAt).toLocaleString()}` : ''}
           let allFollowers: any[] = [];
           let nextCursor: string | undefined = paginationCursor;
           let batchCount = 0;
+          let failedError: string | undefined;
           const effectiveMaxPages = Math.min(MAX_BATCHES, maxPages);
 
           // Loop to fetch followers with pagination
@@ -1573,21 +1504,22 @@ ${p?.indexedAt ? `Indexed at: ${new Date(p.indexedAt).toLocaleString()}` : ''}
             const batchLimit = Math.min(MAX_BATCH_SIZE, limit - allFollowers.length);
 
             // Make the API call with cursor if we have one
-            const response = await currentAgent.app.bsky.graph.getFollowers({
+            const page = await tryFetchPage(() => currentAgent.app.bsky.graph.getFollowers({
               actor: cleanHandle(user),
               limit: batchLimit,
               cursor: nextCursor
-            });
+            }));
 
-            if (!response.success) {
-              // If we've already fetched some followers, return those
-              if (allFollowers.length > 0) {
-                break;
+            if (!page.ok) {
+              if (batchCount === 0) {
+                return mcpErrorResponse(`Error fetching followers for ${user}: ${page.error}`);
               }
-              return mcpErrorResponse(`Failed to fetch followers for ${user}.`);
+              // After a good page, show what was fetched; the cursor retries this one.
+              failedError = page.error;
+              break;
             }
 
-            const { followers, cursor } = response.data;
+            const { followers, cursor } = page.data;
 
             // Add the fetched followers to our collection
             allFollowers = allFollowers.concat(followers);
@@ -1602,8 +1534,13 @@ ${p?.indexedAt ? `Indexed at: ${new Date(p.indexedAt).toLocaleString()}` : ''}
             }
           }
 
+          const failedText = failedError !== undefined ? `\n\n${failedPageNote(failedError)}` : "";
+
           if (allFollowers.length === 0) {
-            return mcpSuccessResponse(`@${user} doesn't have any followers.`);
+            const message = !sawWholeList(paginationCursor, nextCursor, failedError)
+              ? `No followers of @${user} on the pages fetched.`
+              : `@${user} doesn't have any followers.`;
+            return mcpSuccessResponse(`${message}${failedText}\n\n${formatPaginationInfo(paginationCursor, nextCursor)}`);
           }
 
           // Format the followers list
@@ -1621,7 +1558,7 @@ ${p?.indexedAt ? `Indexed at: ${new Date(p.indexedAt).toLocaleString()}` : ''}
           }).join("\n\n");
 
           // Create a summary
-          const summaryText = `Retrieved ${allFollowers.length} followers of @${user}.${nextCursor ? ' More results are available.' : ''}\n\n${formatPaginationInfo(paginationCursor, nextCursor)}`;
+          const summaryText = `Retrieved ${allFollowers.length} followers of @${user}.${nextCursor ? ' More results are available.' : ''}${failedText}\n\n${formatPaginationInfo(paginationCursor, nextCursor)}`;
 
           return mcpSuccessResponse(`${summaryText}\n\n${formattedFollowers}`);
 
@@ -1678,7 +1615,10 @@ ${p?.indexedAt ? `Indexed at: ${new Date(p.indexedAt).toLocaleString()}` : ''}
         const { likes } = likesResponse.data;
 
         if (!likes || likes.length === 0) {
-          return mcpSuccessResponse(`No likes found for this post.\n\n${formatPaginationInfo(paginationCursor, likesResponse.data.cursor)}`);
+          const message = sawWholeList(paginationCursor, likesResponse.data.cursor, undefined)
+            ? "No likes found for this post."
+            : "No likes for this post on this page.";
+          return mcpSuccessResponse(`${message}\n\n${formatPaginationInfo(paginationCursor, likesResponse.data.cursor)}`);
         }
 
         // Format the likes list
