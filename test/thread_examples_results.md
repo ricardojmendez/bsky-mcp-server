@@ -424,7 +424,7 @@ A ∩ C ~= Likely bangers
                                           <content>
                                             yeeessss
 
-I think two of the ideas dropped pretty early on (scenes & per-profile outline hashtag filtering) would together tie into this pretty well
+I think two of the ideas dropped pretty early on (scenes &amp; per-profile outline hashtag filtering) would together tie into this pretty well
 
 stuff needs to belong somewhere — open data lake is fine at the appview level, becomes more awkward as it becomes more granular
                                           </content>
@@ -458,7 +458,7 @@ Not sure if spheres solve curation-ranking tho
                                           </content>
                                           <embed type="link">
                                             Title: "a monkey is sitting on a rock in the woods and looking at something ."
-                                            URL: https://media.tenor.com/VOuZA06iyJcAAAAC/viyeongg-bored-monkey.gif?hh=498&ww=329
+                                            URL: https://media.tenor.com/VOuZA06iyJcAAAAC/viyeongg-bored-monkey.gif?hh=498&amp;ww=329
                                             Description: "ALT: a monkey is sitting on a rock in the woods and looking at something ."
                                             Thumbnail: https://cdn.bsky.app/img/feed_thumbnail/plain/did:plc:echizhaaqev7ver7l6acqbug/bafkreigqykhejnnq45imm3ho2x6r7ohg5d26gvsaswi5vznsjrjprctukm@jpeg
                                           </embed>
@@ -469,7 +469,7 @@ Not sure if spheres solve curation-ranking tho
                                           </content>
                                           <embed type="link">
                                             Title: "a little girl is laying on an office chair"
-                                            URL: https://media.tenor.com/DqVSB4Tikr4AAAAC/bored-and.gif?hh=498&ww=373
+                                            URL: https://media.tenor.com/DqVSB4Tikr4AAAAC/bored-and.gif?hh=498&amp;ww=373
                                             Description: "ALT: a little girl is laying on an office chair"
                                             Thumbnail: https://cdn.bsky.app/img/feed_thumbnail/plain/did:plc:echizhaaqev7ver7l6acqbug/bafkreidanf7ez7qdlmo6b4hgoarrsfujowikj4z3jksl23brhprwp6nno4@jpeg
                                           </embed>
@@ -480,7 +480,7 @@ Not sure if spheres solve curation-ranking tho
                                           </content>
                                           <embed type="link">
                                             Title: "a chimpanzee is laying on a couch and pointing at a piece of paper"
-                                            URL: https://media.tenor.com/yxGoYdNazpsAAAAC/stan-twitter-monkey.gif?hh=498&ww=498
+                                            URL: https://media.tenor.com/yxGoYdNazpsAAAAC/stan-twitter-monkey.gif?hh=498&amp;ww=498
                                             Description: "ALT: a chimpanzee is laying on a couch and pointing at a piece of paper"
                                             Thumbnail: https://cdn.bsky.app/img/feed_thumbnail/plain/did:plc:echizhaaqev7ver7l6acqbug/bafkreiamla25c3j6gvqiss64goxjwz6rkn6w36jj3646ixg2cqyvlb5ahu@jpeg
                                           </embed>
@@ -502,7 +502,7 @@ Not sure if spheres solve curation-ranking tho
                                 </post>
                                 <post type="reply" uri="at://did:plc:2zxlmj2dvub7smpul2lvwqfk/app.bsky.feed.post/3lmotue32l225" bsky_url="https://bsky.app/profile/mathewlowry.bsky.social/post/3lmotue32l225" author_name="Mathew Lowry" author_handle="mathewlowry.bsky.social" posted_at="4/13/2025, 3:32:43 AM" reply_to="at://did:plc:fpruhuo22xkm5o7ttr2ktxdo/app.bsky.feed.post/3lmmuyumadt2n">
                                   <content>
-                                    Fwiw, each visitor to a Hub can create a near-infinite set of collections of its content by combining tags & type (like/think/do) - eg <https://myhub.ai/@mathewlowry/?tags=psychology&types=like&types=do&types=think&timeframe=anytime&quality=all&tags=social+media>
+                                    Fwiw, each visitor to a Hub can create a near-infinite set of collections of its content by combining tags &amp; type (like/think/do) - eg <https://myhub.ai/@mathewlowry/?tags=psychology&amp;types=like&amp;types=do&amp;types=think&amp;timeframe=anytime&amp;quality=all&amp;tags=social+media>
 
 Each has its own RSS feed, but resources are currently presented reverse chrono. Maybe I should provide other sort options. Thoughts?
                                   </content>
@@ -511,7 +511,7 @@ Each has its own RSS feed, but resources are currently presented reverse chrono.
                             </post>
                             <post type="reply" uri="at://did:plc:dbulwkpel5g7wql2tyfmifcc/app.bsky.feed.post/3lmmvh2rmpc25" bsky_url="https://bsky.app/profile/cmpell.bsky.social/post/3lmmvh2rmpc25" author_name="Valentino &amp; auntchristine" author_handle="cmpell.bsky.social" posted_at="4/12/2025, 8:55:45 AM" reply_to="at://did:plc:fpruhuo22xkm5o7ttr2ktxdo/app.bsky.feed.post/3lmmuyum7el2n">
                               <content>
-                                I sincerely hate feeds.  Give me the old Shitter format. I prefer a reverse chrono timeline and maybe only an additional "Following" (accounts not topics) feed with great hashtag searching & Trending.. I bet public figures, city & state agencies & news sources prefer it also.
+                                I sincerely hate feeds.  Give me the old Shitter format. I prefer a reverse chrono timeline and maybe only an additional "Following" (accounts not topics) feed with great hashtag searching &amp; Trending.. I bet public figures, city &amp; state agencies &amp; news sources prefer it also.
                               </content>
                               Engagement: 4 likes, 0 reposts, 0 replies
                             </post>
@@ -681,7 +681,7 @@ Would a tool like graze help? Using lists from people to provide curation, whils
           <replies>
             <post type="reply" uri="at://did:plc:kkf4naxqmweop7dv4l2iqqf5/app.bsky.feed.post/3lmmyvbxho22j" bsky_url="https://bsky.app/profile/aendra.com/post/3lmmyvbxho22j" author_name="ændra." author_handle="aendra.com" posted_at="4/12/2025, 9:57:23 AM" reply_to="at://did:plc:kkf4naxqmweop7dv4l2iqqf5/app.bsky.feed.post/3lmmxwxrzks2j">
               <content>
-                It's also really opened up what I can do with sorting because it provides so much signal versus when I was running my own firehose consumer. The other night someone was moaning about  Trending News having a lot of stale news, so I edited the sorting algo, from my phone in the bathtub, in <5 minutes.
+                It's also really opened up what I can do with sorting because it provides so much signal versus when I was running my own firehose consumer. The other night someone was moaning about  Trending News having a lot of stale news, so I edited the sorting algo, from my phone in the bathtub, in &lt;5 minutes.
               </content>
               Engagement: 9 likes, 0 reposts, 0 replies
             </post>
@@ -875,8 +875,8 @@ Right now the hyper-activity is being rewarded and there is no path for the cura
                                   </content>
                                   <embed type="link">
                                     Title: "The Humans-in-the-Loop Feed for the Aviation Community"
-                                    URL: https://blufly.media/feed/?utm_source=intellog.com&utm_campaign=06024
-                                    Description: "Featuring posts from our excellent Trusted Contributors 🛡️. If it&apos;s made by people and flying up to the Kármán Line, you&apos;ll find it here."
+                                    URL: https://blufly.media/feed/?utm_source=intellog.com&amp;utm_campaign=06024
+                                    Description: "Featuring posts from our excellent Trusted Contributors 🛡️. If it's made by people and flying up to the Kármán Line, you'll find it here."
                                     Thumbnail: https://cdn.bsky.app/img/feed_thumbnail/plain/did:plc:2rksch7psuzxuyajs542twor/bafkreie2ca56guo3y6chd6upkqsbbom35bgnkwwis66uzrmmiqammaursa@jpeg
                                   </embed>
                                 </post>

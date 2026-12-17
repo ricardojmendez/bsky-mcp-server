@@ -54,9 +54,18 @@ Threads are represented hierarchically with nested <replies> elements:
 Key elements for thread representation:
 - The root post is placed at the top level
 - Each `<post>` with replies contains a `<replies>` section
-- Each reply includes a `<reply_to>` element with the URI of its parent
+- Each reply includes a `reply_to` attribute with the URI of its parent
 - Nesting directly represents the conversation structure
 - Indentation in the XML visually clarifies the thread hierarchy
+
+### Replies in feeds
+
+A page of a feed (timeline, author feed, custom feed, list, likes, search results) rarely holds whole conversations. Every item of the page is rendered exactly once, whatever the page leaves out:
+- A reply whose parent is in the same page is nested in that post's `<replies>`, in feed order. When the parent appears more than once (for example as the original and as reposts), the reply nests under its first appearance.
+- Any other item is a top-level entry, and top-level entries keep the order of the feed.
+- A reply whose parent does not appear anywhere in the output carries `parent_shown="false"`: it is shown without the post it answers, which `reply_to` still names. This covers a parent or root outside the page, a gap in the middle of a chain, and a parent that is blocked or deleted.
+- Each repost is its own `<repost>` entry with its own reposter, even when the same post also appears as an original or in other reposts.
+- Malformed data that makes replies point at each other in a loop is cut at the earliest item of the loop in feed order, which becomes a top-level entry carrying the rest.
 
 ## Complete Specification Example
 
@@ -225,6 +234,7 @@ Each post includes:
 - `author_handle` - The handle of the post author
 - `posted_at` - Timestamp when the post was created
 - `reply_to` - at uri of post this is a reply to
+- `parent_shown` - in feeds, `"false"` on a reply whose parent is not in the output (see "Replies in feeds"); absent otherwise
 - ` engement` - likes, reposts, replies, quotes 
 - Post content (wrapped in `<content>` tags)
 
@@ -249,6 +259,12 @@ Embeds are contained in `<embed>` tags with a type attribute:
 ### Hierarchical Structure
 - Replies can be nested in `<replies>` tags under their parent post
 - The `parent_uri` attribute provides explicit relationship information by referencing the URI of the parent post
+
+### Escaping
+Post data is untrusted: display names, handles, record URIs and dates, post text, alt text and link cards are all written by someone else, so none of it can be allowed to look like structure.
+- Attribute values are escaped with `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&apos;`, and line breaks and tabs inside them are written as `&#10;`, `&#13;` and `&#9;`, so a value can never close its attribute, add another one, or leave its tag's line.
+- Text content (post bodies, quoted post bodies, embed lines such as image descriptions, link titles, descriptions and URLs) is escaped with `&amp;`, `&lt;` and `&gt;` only, so it can never open or close an element. Quotes are left as they are. The markdown autolink brackets around links in post bodies (`<https://...>`) are added by the formatter and are not escaped; the link inside them is.
+- Every value is escaped exactly once.
 
 ## Implementation Notes
 

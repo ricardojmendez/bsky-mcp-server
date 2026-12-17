@@ -19,6 +19,20 @@ import { escapeXml } from './utils.js';
  * @returns Markdown formatted text with proper links and mentions
  */
 export function facetsToMarkdown(text: string, facets?: any[]): string {
+  return renderFacets(text, facets, value => value);
+}
+
+/**
+ * The same Markdown as `facetsToMarkdown`, made safe to place inside an
+ * element: every piece that comes from the post (text, link targets, mention
+ * DIDs, tags) goes through `escapeText`, while the autolink brackets this
+ * function adds itself stay literal.
+ */
+function facetsToContent(text: string, facets?: any[]): string {
+  return renderFacets(text, facets, escapeText);
+}
+
+function renderFacets(text: string, facets: any[] | undefined, esc: (value: string) => string): string {
   if (!text) return '';
   
   // Initialize RichText with the text and facets
@@ -29,13 +43,13 @@ export function facetsToMarkdown(text: string, facets?: any[]): string {
   for (const segment of rt.segments()) {
     if (segment.isLink()) {
       //markdown += `[${segment.text}](${segment.link?.uri})`;
-      markdown += `<${segment.link?.uri}>`; // use the markdown auto-link syntax for simplicity for the LLM instead of linking the text fragment
+      markdown += `<${esc(segment.link?.uri ?? '')}>`; // use the markdown auto-link syntax for simplicity for the LLM instead of linking the text fragment
     } else if (segment.isMention()) {
-      markdown += `[${segment.text}](https://bsky.app/profile/${segment.mention?.did})`;
+      markdown += `[${esc(segment.text)}](https://bsky.app/profile/${esc(segment.mention?.did ?? '')})`;
     } else if (segment.isTag()) {
-      markdown += `#${segment.tag?.tag}`;
+      markdown += `#${esc(segment.tag?.tag ?? '')}`;
     } else {
-      markdown += segment.text;
+      markdown += esc(segment.text);
     }
   }
   
@@ -69,6 +83,40 @@ function createBskyUrl(uri: string, handle?: string): string {
 }
 
 /**
+ * Escape a value for element text content. Only `&`, `<` and `>` are
+ * escaped: that is enough to stop text from opening or closing an element,
+ * and quotes stay readable.
+ */
+function escapeText(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/**
+ * Escape a value for a double-quoted attribute. On top of `escapeXml`, line
+ * breaks and tabs become character references, so an attribute value always
+ * stays on its tag's line and keeps its exact content.
+ */
+function escapeAttr(value: unknown): string {
+  return escapeXml(String(value ?? ''))
+    .replace(/\n/g, '&#10;')
+    .replace(/\r/g, '&#13;')
+    .replace(/\t/g, '&#9;');
+}
+
+/**
+ * Build a space-separated attribute string from ordered [key, value] pairs.
+ * Every value is escaped here and nowhere else, so an untrusted string (a
+ * display name, a handle, a URI from a record) can neither end its attribute
+ * early nor be escaped twice.
+ */
+function xmlAttrs(entries: Array<readonly [string, unknown]>): string {
+  return entries.map(([key, value]) => `${key}="${escapeAttr(value)}"`).join(' ');
+}
+
+/**
  * Determines the post type based on its properties
  */
 function determinePostType(post: AppBskyFeedDefs.PostView, reason?: AppBskyFeedDefs.ReasonRepost): string[] {
@@ -95,33 +143,110 @@ function determinePostType(post: AppBskyFeedDefs.PostView, reason?: AppBskyFeedD
 }
 
 /**
+ * The URI of the post a feed item replies to, or undefined when it is not a
+ * reply. The record is the source: it is there even when the hydrated
+ * `reply.parent` view is a blocked or deleted post, and in search results,
+ * which carry no `reply` view at all.
+ */
+function parentUriOf(feedItem: AppBskyFeedDefs.FeedViewPost): string | undefined {
+  const record = feedItem.post.record as AppBskyFeedPost.Record;
+  if (!record?.reply) return undefined;
+  const recordUri = (record.reply as any).parent?.uri;
+  if (typeof recordUri === 'string' && recordUri) return recordUri;
+  const parent = feedItem.reply?.parent;
+  if (parent && parent.$type === 'app.bsky.feed.defs#postView') {
+    return (parent as AppBskyFeedDefs.PostView).uri;
+  }
+  return undefined;
+}
+
+/**
+ * How a post sits in the rendered page.
+ * - `parentShown`: whether the post it replies to appears anywhere in the
+ *   same output. When it does not, a reply says so with
+ *   `parent_shown="false"`, since it is shown without its context.
+ * - `replies`: rendered replies (each a top-level block, as `formatPost`
+ *   returns it) to nest inside this post.
+ */
+interface FeedPostContext {
+  parentShown?: boolean;
+  replies?: string[];
+}
+
+/**
+ * Attributes of a feed `<post>` element, escaped.
+ */
+function feedPostAttrs(feedItem: AppBskyFeedDefs.FeedViewPost, parentShown: boolean): string {
+  const { post } = feedItem;
+  const types = determinePostType(post);
+  const record = post.record as AppBskyFeedPost.Record;
+  const entries: Array<readonly [string, unknown]> = [
+    ['type', types.join(',')],
+    ['uri', post.uri],
+    ['bsky_url', createBskyUrl(post.uri, post.author.handle)],
+    ['author_name', post.author.displayName || ''],
+    ['author_handle', post.author.handle],
+    ['posted_at', formatDate(record.createdAt)],
+  ];
+  if (types.includes('reply')) {
+    const parentUri = parentUriOf(feedItem);
+    if (parentUri) entries.push(['reply_to', parentUri]);
+    if (!parentShown) entries.push(['parent_shown', 'false']);
+  }
+  return xmlAttrs(entries);
+}
+
+/**
+ * Shift every line of a rendered block in by `prefix`. Whitespace-only lines
+ * are emptied rather than grown, so nesting adds no trailing whitespace.
+ */
+function indentBlock(block: string, prefix: string): string {
+  return block.split('\n').map(line => (line.trim() ? `${prefix}${line}` : '')).join('\n');
+}
+
+/**
+ * The `<replies>` section of a post whose content sits at `indentation`.
+ * Each reply block comes in at top-level depth and is shifted under the post.
+ */
+function formatRepliesSection(replies: string[] | undefined, indentation: string): string {
+  if (!replies || replies.length === 0) return '';
+  const blocks = replies.map(block => indentBlock(block, indentation));
+  return `\n${indentation}<replies>\n${blocks.join('\n')}\n${indentation}</replies>\n`;
+}
+
+/**
  * Format a single post according to the spec
  */
-function formatPost(feedItem: AppBskyFeedDefs.FeedViewPost): string {
-  const { post, reply, reason } = feedItem;
+function formatPost(feedItem: AppBskyFeedDefs.FeedViewPost, context: FeedPostContext = {}): string {
+  const { post, reason } = feedItem;
+  const parentShown = context.parentShown ?? false;
   
   // Handle repost specially
   if (reason && reason.$type === 'app.bsky.feed.defs#reasonRepost') {
     // Create a repost element with the reposter's info
     const reasonRepost = reason as AppBskyFeedDefs.ReasonRepost;
     const formattedDate = formatDate(reasonRepost.indexedAt || '');
-    let result = `  <repost author_name="${reasonRepost.by.displayName || ''}" author_handle="${reasonRepost.by.handle}" reposted_at="${formattedDate}">\n`;
+    let result = `  <repost ${xmlAttrs([
+      ['author_name', reasonRepost.by.displayName || ''],
+      ['author_handle', reasonRepost.by.handle],
+      ['reposted_at', formattedDate],
+    ])}>\n`;
     
     // Format the original post (without the repost type)
-    const types = determinePostType(post);
-    const bskyUrl = createBskyUrl(post.uri, post.author.handle);
     const record = post.record as AppBskyFeedPost.Record;
-    const postDate = formatDate(record.createdAt);
     
     // Add the post inside the repost
-    result += `    <post type="${types.join(',')}" uri="${post.uri}" bsky_url="${bskyUrl}" author_name="${post.author.displayName || ''}" author_handle="${post.author.handle}" posted_at="${postDate}">\n`;
-    result += `      <content>\n        ${facetsToMarkdown(record.text, record.facets)}\n      </content>\n`;
+    result += `    <post ${feedPostAttrs(feedItem, parentShown)}>\n`;
+    result += `      <content>\n        ${facetsToContent(record.text, record.facets)}\n      </content>\n`;
     
     // Add embeds
     result += formatEmbeds(post, '      ');
     
     // Add engagement metrics info (without Posted: prefix)
     result += `      \n      Engagement: ${post.likeCount} likes, ${post.repostCount} reposts, ${post.replyCount} replies${post.quoteCount ? ', ' + post.quoteCount + ' quotes' : ''}\n`;
+    
+    // Replies to the reposted post nest inside it
+    result += formatRepliesSection(context.replies, '      ');
     
     // Close the post and repost tags
     result += `    </post>\n`;
@@ -131,25 +256,13 @@ function formatPost(feedItem: AppBskyFeedDefs.FeedViewPost): string {
   }
   
   // For non-reposts, continue with normal formatting
-  const types = determinePostType(post, reason as AppBskyFeedDefs.ReasonRepost);
-  const bskyUrl = createBskyUrl(post.uri, post.author.handle);
   const record = post.record as AppBskyFeedPost.Record;
-  const postDate = formatDate(record.createdAt);
-  
-  // Start building the post tag with all the attributes
-  let postAttrs = `type="${types.join(',')}" uri="${post.uri}" bsky_url="${bskyUrl}" author_name="${post.author.displayName || ''}" author_handle="${post.author.handle}" posted_at="${postDate}"`;
-  
-  // Add reply_to attribute if this is a reply
-  if (reply && types.includes('reply') && reply.parent.$type === 'app.bsky.feed.defs#postView') {
-    const parentUri = (reply.parent as AppBskyFeedDefs.PostView).uri;
-    postAttrs += ` reply_to="${parentUri}"`;
-  }
   
   // Start the post tag with all attributes
-  let result = `  <post ${postAttrs}>\n`;
+  let result = `  <post ${feedPostAttrs(feedItem, parentShown)}>\n`;
   
   // Add post content
-  result += `    <content>\n      ${facetsToMarkdown(record.text, record.facets)}\n    </content>\n`;
+  result += `    <content>\n      ${facetsToContent(record.text, record.facets)}\n    </content>\n`;
   
   // Handle quote posts
   if (post.embed && post.embed.$type === 'app.bsky.embed.record#view') {
@@ -159,8 +272,14 @@ function formatPost(feedItem: AppBskyFeedDefs.FeedViewPost): string {
       const quotedUrl = createBskyUrl(recordView.uri, recordView.author.handle);
       const quotedRecord = recordView.value as { text: string; createdAt: string };
       const quotedPostDate = formatDate(quotedRecord.createdAt);
-      result += `    \n    <quoted_post uri="${recordView.uri}" bsky_url="${quotedUrl}" author_name="${recordView.author.displayName || ''}" author_handle="${recordView.author.handle}" posted_at="${quotedPostDate}">\n`;
-      result += `      <content>\n        ${facetsToMarkdown(quotedRecord.text, (quotedRecord as any).facets)}\n      </content>\n`;
+      result += `    \n    <quoted_post ${xmlAttrs([
+        ['uri', recordView.uri],
+        ['bsky_url', quotedUrl],
+        ['author_name', recordView.author.displayName || ''],
+        ['author_handle', recordView.author.handle],
+        ['posted_at', quotedPostDate],
+      ])}>\n`;
+      result += `      <content>\n        ${facetsToContent(quotedRecord.text, (quotedRecord as any).facets)}\n      </content>\n`;
       result += `      \n      Engagement: ${recordView.likeCount || 0} likes, ${recordView.repostCount || 0} reposts, ${recordView.replyCount || 0} replies\n`;
       result += `    </quoted_post>\n`;
     }
@@ -171,6 +290,9 @@ function formatPost(feedItem: AppBskyFeedDefs.FeedViewPost): string {
   
   // Add engagement metrics (without Posted: prefix)
   result += `    \n    Engagement: ${post.likeCount} likes, ${post.repostCount} reposts, ${post.replyCount} replies${post.quoteCount ? ', ' + post.quoteCount + ' quotes' : ''}\n`;
+  
+  // Nest replies that are in the same page
+  result += formatRepliesSection(context.replies, '    ');
   
   // Close the post tag
   result += `  </post>`;
@@ -191,8 +313,8 @@ function formatEmbeds(post: AppBskyFeedDefs.PostView, indentation: string = ''):
       if (imagesEmbed.images) {
         imagesEmbed.images.forEach((image) => {
           result += `${indentation}\n${indentation}<embed type="image">\n`;
-          result += `${indentation}  Image description: "${image.alt || 'No description provided'}"\n`;
-          result += `${indentation}  Image URL: ${image.fullsize || image.thumb || ''}\n`;
+          result += `${indentation}  Image description: "${escapeText(image.alt || 'No description provided')}"\n`;
+          result += `${indentation}  Image URL: ${escapeText(image.fullsize || image.thumb || '')}\n`;
           result += `${indentation}</embed>\n`;
         });
       }
@@ -202,9 +324,9 @@ function formatEmbeds(post: AppBskyFeedDefs.PostView, indentation: string = ''):
       const externalEmbed = post.embed as AppBskyEmbedExternal.View;
       if (externalEmbed.external) {
         result += `${indentation}\n${indentation}<embed type="link">\n`;
-        result += `${indentation}  Title: "${externalEmbed.external.title}"\n`;
-        result += `${indentation}  URL: ${externalEmbed.external.uri}\n`;
-        result += `${indentation}  Description: "${externalEmbed.external.description}"\n`;
+        result += `${indentation}  Title: "${escapeText(externalEmbed.external.title)}"\n`;
+        result += `${indentation}  URL: ${escapeText(externalEmbed.external.uri)}\n`;
+        result += `${indentation}  Description: "${escapeText(externalEmbed.external.description)}"\n`;
         result += `${indentation}</embed>\n`;
       }
     }
@@ -213,10 +335,10 @@ function formatEmbeds(post: AppBskyFeedDefs.PostView, indentation: string = ''):
       const videoEmbed = post.embed as AppBskyEmbedVideo.View;
       result += `${indentation}\n${indentation}<embed type="video">\n`;
       if (videoEmbed.thumbnail) {
-        result += `${indentation}  Thumbnail: ${videoEmbed.thumbnail || ''}\n`;
+        result += `${indentation}  Thumbnail: ${escapeText(videoEmbed.thumbnail)}\n`;
       }
       if (videoEmbed.playlist) {
-        result += `${indentation}  Playlist: ${videoEmbed.playlist || ''}\n`;
+        result += `${indentation}  Playlist: ${escapeText(videoEmbed.playlist)}\n`;
       }
       result += `${indentation}</embed>\n`;
     }
@@ -226,140 +348,92 @@ function formatEmbeds(post: AppBskyFeedDefs.PostView, indentation: string = ''):
 }
 
 /**
- * Format replies for a post
+ * Arrange a page of feed items into trees, by item position.
+ *
+ * A reply nests under its parent when the parent is in the page; anything
+ * else is a root. Every item gets exactly one place, whatever the page
+ * holds:
+ * - A post can appear more than once (as the original and as one or more
+ *   reposts). Each appearance is its own item and keeps its own place;
+ *   replies to that post nest under its first appearance only, so they are
+ *   not repeated.
+ * - A reply whose parent, root or any link of the chain in between is not in
+ *   the page is a root, rendered at its own position.
+ * - A record that replies to itself is a root.
+ * - Malformed data can make replies point at each other in a loop. The loop
+ *   is cut at its earliest item in feed order, which becomes a root carrying
+ *   the rest.
+ *
+ * Roots and each post's replies keep feed order.
  */
-function formatReplies(feedItems: AppBskyFeedDefs.FeedViewPost[], parentUri: string): string {
-  // Find direct replies to this post
-  const replies = feedItems.filter(item => 
-    item.reply && 
-    item.reply.parent.$type === 'app.bsky.feed.defs#postView' &&
-    (item.reply.parent as AppBskyFeedDefs.PostView).uri === parentUri
-  );
-  
-  if (replies.length === 0) {
-    return '';
-  }
-  
-  let result = `\n\n    <replies>\n`;
-  
-  for (const reply of replies) {
-    // Format the reply
-    const formattedReply = formatPost(reply);
-    
-    // Indent the reply content to maintain hierarchy
-    const indentedReply = formattedReply
-      .split('\n')
-      .map(line => `      ${line}`)
-      .join('\n');
-    
-    result += indentedReply;
-    
-    // Check for nested replies (recursive)
-    const nestedReplies = formatReplies(feedItems, reply.post.uri);
-    if (nestedReplies) {
-      // Add indentation to nested replies
-      const indentedNestedReplies = nestedReplies
-        .split('\n')
-        .map(line => `  ${line}`)
-        .join('\n');
-      
-      // Insert before the closing post tag
-      const lastPostTagIndex = indentedReply.lastIndexOf('</post>');
-      result = result.substring(0, lastPostTagIndex) + indentedNestedReplies + result.substring(lastPostTagIndex);
+function arrangeFeed(feedItems: AppBskyFeedDefs.FeedViewPost[]): { roots: number[]; children: number[][] } {
+  const count = feedItems.length;
+  const firstIndexByUri = new Map<string, number>();
+  feedItems.forEach((feedItem, index) => {
+    if (!firstIndexByUri.has(feedItem.post.uri)) firstIndexByUri.set(feedItem.post.uri, index);
+  });
+
+  const parentOf = feedItems.map(feedItem => {
+    const parentUri = parentUriOf(feedItem);
+    if (!parentUri || parentUri === feedItem.post.uri) return -1;
+    return firstIndexByUri.get(parentUri) ?? -1;
+  });
+
+  // Cut loops: walk up from each item; reaching an item already on the
+  // current path means the path closed into a loop.
+  const ON_PATH = 1;
+  const DONE = 2;
+  const state = new Uint8Array(count);
+  for (let start = 0; start < count; start++) {
+    const path: number[] = [];
+    let current = start;
+    while (current !== -1 && state[current] === 0) {
+      state[current] = ON_PATH;
+      path.push(current);
+      current = parentOf[current];
     }
+    if (current !== -1 && state[current] === ON_PATH) {
+      const loop = path.slice(path.indexOf(current));
+      parentOf[Math.min(...loop)] = -1;
+    }
+    for (const index of path) state[index] = DONE;
   }
-  
-  result += `\n    </replies>`;
-  return result;
+
+  const roots: number[] = [];
+  const children: number[][] = feedItems.map(() => []);
+  for (let index = 0; index < count; index++) {
+    if (parentOf[index] === -1) roots.push(index);
+    else children[parentOf[index]].push(index);
+  }
+  return { roots, children };
 }
 
 /**
- * Group feed items into threads
- */
-function groupThreads(feedItems: AppBskyFeedDefs.FeedViewPost[]): { 
-  threads: Map<string, AppBskyFeedDefs.FeedViewPost[]>, 
-  standalone: AppBskyFeedDefs.FeedViewPost[] 
-} {
-  const threads = new Map<string, AppBskyFeedDefs.FeedViewPost[]>();
-  const standalone: AppBskyFeedDefs.FeedViewPost[] = [];
-  
-  for (const item of feedItems) {
-    if (item.reply) {
-      // This is part of a thread
-      const rootUri = item.reply.root.$type === 'app.bsky.feed.defs#postView' ? 
-        (item.reply.root as AppBskyFeedDefs.PostView).uri : '';
-      
-      if (rootUri && !threads.has(rootUri)) {
-        threads.set(rootUri, []);
-      }
-      
-      if (rootUri) {
-        threads.get(rootUri)?.push(item);
-      }
-    } else {
-      // This is a standalone post
-      standalone.push(item);
-    }
-  }
-  
-  return { threads, standalone };
-}
-
-/**
- * Format a complete thread
- */
-function formatThread(feedItems: AppBskyFeedDefs.FeedViewPost[], rootUri: string): string {
-  // Find the root post
-  const rootPost = feedItems.find(item => 
-    item.post.uri === rootUri || 
-    (item.reply && 
-     item.reply.root.$type === 'app.bsky.feed.defs#postView' &&
-     (item.reply.root as AppBskyFeedDefs.PostView).uri === rootUri && 
-     item.reply.parent.$type === 'app.bsky.feed.defs#postView' &&
-     (item.reply.parent as AppBskyFeedDefs.PostView).uri === rootUri)
-  );
-  
-  if (!rootPost) {
-    return '';
-  }
-  
-  // Format the root post
-  let result = formatPost(rootPost);
-  
-  // Add replies
-  const replies = formatReplies(feedItems, rootUri);
-  if (replies) {
-    // Insert before the closing post tag
-    const lastPostTagIndex = result.lastIndexOf('</post>');
-    // If the post is a repost, we need to insert the replies into the nested post
-    if (result.includes('<repost') && result.includes('</post>')) {
-      result = result.substring(0, lastPostTagIndex) + replies + result.substring(lastPostTagIndex);
-    } else {
-      result = result.substring(0, lastPostTagIndex) + replies + result.substring(lastPostTagIndex);
-    }
-  }
-  
-  return result;
-}
-
-/**
- * Preprocess multiple posts into the XML format defined in the spec
+ * Preprocess multiple posts into the XML format defined in the spec.
+ *
+ * Every item passed in is rendered exactly once. A reply whose parent is in
+ * the page is nested in that post's `<replies>`; any other item is a
+ * top-level entry at its own position in the feed, and a reply among them
+ * whose parent is nowhere in the output carries `parent_shown="false"`.
  */
 export function preprocessPosts(feedItems: AppBskyFeedDefs.FeedViewPost[]): string {
   let result = '<posts>\n';
   
-  // Group into threads and standalone posts
-  const { threads, standalone } = groupThreads(feedItems);
+  const { roots, children } = arrangeFeed(feedItems);
+  const presentUris = new Set(feedItems.map(feedItem => feedItem.post.uri));
   
-  // Format threads
-  threads.forEach((items, rootUri) => {
-    result += formatThread(items, rootUri) + '\n\n';
-  });
+  const render = (index: number): string => {
+    const feedItem = feedItems[index];
+    const parentUri = parentUriOf(feedItem);
+    return formatPost(feedItem, {
+      parentShown: parentUri !== undefined && presentUris.has(parentUri),
+      replies: children[index].map(render),
+    });
+  };
   
-  // Format standalone posts
-  standalone.forEach(item => {
-    result += formatPost(item) + '\n\n';
-  });
+  for (const index of roots) {
+    result += render(index) + '\n\n';
+  }
   
   // Remove trailing newlines and add closing tag
   result = result.trimEnd() + '\n</posts>';
@@ -461,13 +535,18 @@ function processThreadViewPostChain(postChain: any[], indentLevel: number): stri
     }
     
     // Start building post tag attributes
-    let postAttrs = `type="${postType}" uri="${post.uri}" bsky_url="https://bsky.app/profile/${post.author.handle}/post/${post.uri.split('/').pop()}" `;
-    postAttrs += `author_name="${escapeXml(post.author.displayName || post.author.handle)}" author_handle="${post.author.handle}" `;
-    postAttrs += `posted_at="${new Date(post.indexedAt || record.createdAt).toLocaleString()}"`;
+    let postAttrs = xmlAttrs([
+      ['type', postType],
+      ['uri', post.uri],
+      ['bsky_url', `https://bsky.app/profile/${post.author.handle}/post/${post.uri.split('/').pop()}`],
+      ['author_name', post.author.displayName || post.author.handle],
+      ['author_handle', post.author.handle],
+      ['posted_at', new Date(post.indexedAt || record.createdAt).toLocaleString()],
+    ]);
     
     // Add reply_to attribute if it's a reply
     if (isReply && record.reply && record.reply.parent && record.reply.parent.uri) {
-      postAttrs += ` reply_to="${record.reply.parent.uri}"`;
+      postAttrs += ` ${xmlAttrs([['reply_to', record.reply.parent.uri]])}`;
     }
     
     // If this is the originally requested post, mark it
@@ -479,20 +558,22 @@ function processThreadViewPostChain(postChain: any[], indentLevel: number): stri
     output += `${indent}<post ${postAttrs}>\n`;
     
     // Add content, using facetsToMarkdown to properly handle links, mentions, hashtags
-    output += `${indent}  <content>\n${indent}    ${facetsToMarkdown(record.text || '', record.facets)}\n${indent}  </content>\n`;
+    output += `${indent}  <content>\n${indent}    ${facetsToContent(record.text || '', record.facets)}\n${indent}  </content>\n`;
     
     // Add quoted post if present
     if (isQuote && post.embed && post.embed.record) {
       const quoted = post.embed.record;
       if (quoted.uri && quoted.author && quoted.author.handle) {
-        output += `${indent}  <quoted_post uri="${quoted.uri}" `;
-        output += `bsky_url="https://bsky.app/profile/${quoted.author.handle}/post/${quoted.uri.split('/').pop()}" `;
-        output += `author_name="${escapeXml(quoted.author.displayName || quoted.author.handle)}" `;
-        output += `author_handle="${quoted.author.handle}" `;
-        output += `posted_at="${new Date(quoted.indexedAt || Date.now()).toLocaleString()}">\n`;
+        output += `${indent}  <quoted_post ${xmlAttrs([
+          ['uri', quoted.uri],
+          ['bsky_url', `https://bsky.app/profile/${quoted.author.handle}/post/${quoted.uri.split('/').pop()}`],
+          ['author_name', quoted.author.displayName || quoted.author.handle],
+          ['author_handle', quoted.author.handle],
+          ['posted_at', new Date(quoted.indexedAt || Date.now()).toLocaleString()],
+        ])}>\n`;
         
         // Use facetsToMarkdown for quoted content as well
-        output += `${indent}    <content>\n${indent}      ${facetsToMarkdown((quoted.value && quoted.value.text) || '', (quoted.value && quoted.value.facets) || [])}\n${indent}    </content>\n`;
+        output += `${indent}    <content>\n${indent}      ${facetsToContent((quoted.value && quoted.value.text) || '', (quoted.value && quoted.value.facets) || [])}\n${indent}    </content>\n`;
         
         // Add engagement metrics for quoted post
         if (quoted.likeCount || quoted.repostCount || quoted.replyCount) {
@@ -514,10 +595,10 @@ function processThreadViewPostChain(postChain: any[], indentLevel: number): stri
           if (!image) continue;
           output += `${indent}  <embed type="image">\n`;
           if (image.alt) {
-            output += `${indent}    Image description: "${escapeXml(image.alt)}"\n`;
+            output += `${indent}    Image description: "${escapeText(image.alt)}"\n`;
           }
           if (image.fullsize || image.thumb) {
-            output += `${indent}    URL: ${image.fullsize || image.thumb}\n`;
+            output += `${indent}    URL: ${escapeText(image.fullsize || image.thumb)}\n`;
           }
           output += `${indent}  </embed>\n`;
         }
@@ -526,16 +607,16 @@ function processThreadViewPostChain(postChain: any[], indentLevel: number): stri
       else if (post.embed.$type === 'app.bsky.embed.external#view' && post.embed.external) {
         output += `${indent}  <embed type="link">\n`;
         if (post.embed.external.title) {
-          output += `${indent}    Title: "${escapeXml(post.embed.external.title)}"\n`;
+          output += `${indent}    Title: "${escapeText(post.embed.external.title)}"\n`;
         }
         if (post.embed.external.uri) {
-          output += `${indent}    URL: ${post.embed.external.uri}\n`;
+          output += `${indent}    URL: ${escapeText(post.embed.external.uri)}\n`;
         }
         if (post.embed.external.description) {
-          output += `${indent}    Description: "${escapeXml(post.embed.external.description)}"\n`;
+          output += `${indent}    Description: "${escapeText(post.embed.external.description)}"\n`;
         }
         if (post.embed.external.thumb) {
-          output += `${indent}    Thumbnail: ${post.embed.external.thumb}\n`;
+          output += `${indent}    Thumbnail: ${escapeText(post.embed.external.thumb)}\n`;
         }
         output += `${indent}  </embed>\n`;
       }
@@ -543,13 +624,13 @@ function processThreadViewPostChain(postChain: any[], indentLevel: number): stri
       else if (post.embed.$type === 'app.bsky.embed.video#view' && post.embed.video) {
         output += `${indent}  <embed type="video">\n`;
         if (post.embed.video.alt) {
-          output += `${indent}    Video description: ${escapeXml(post.embed.video.alt)}\n`;
+          output += `${indent}    Video description: ${escapeText(post.embed.video.alt)}\n`;
         }
         if (post.embed.video.thumb) {
-          output += `${indent}    Thumbnail: ${post.embed.video.thumb}\n`;
+          output += `${indent}    Thumbnail: ${escapeText(post.embed.video.thumb)}\n`;
         }
         if (post.embed.video.url) {
-          output += `${indent}    URL: ${post.embed.video.url}\n`;
+          output += `${indent}    URL: ${escapeText(post.embed.video.url)}\n`;
         }
         output += `${indent}  </embed>\n`;
       }
@@ -630,13 +711,18 @@ export function processThreadViewPost(threadViewPost: any, indentLevel: number):
     }
     
     // Start building post tag attributes
-    let postAttrs = `type="${postType}" uri="${post.uri}" bsky_url="https://bsky.app/profile/${post.author.handle}/post/${post.uri.split('/').pop()}" `;
-    postAttrs += `author_name="${escapeXml(post.author.displayName || post.author.handle)}" author_handle="${post.author.handle}" `;
-    postAttrs += `posted_at="${new Date(post.indexedAt || record.createdAt).toLocaleString()}"`;
+    let postAttrs = xmlAttrs([
+      ['type', postType],
+      ['uri', post.uri],
+      ['bsky_url', `https://bsky.app/profile/${post.author.handle}/post/${post.uri.split('/').pop()}`],
+      ['author_name', post.author.displayName || post.author.handle],
+      ['author_handle', post.author.handle],
+      ['posted_at', new Date(post.indexedAt || record.createdAt).toLocaleString()],
+    ]);
     
     // Add reply_to attribute if it's a reply
     if (isReply && record.reply && record.reply.parent && record.reply.parent.uri) {
-      postAttrs += ` reply_to="${record.reply.parent.uri}"`;
+      postAttrs += ` ${xmlAttrs([['reply_to', record.reply.parent.uri]])}`;
     }
     
     // If this is the originally requested post, mark it
@@ -648,20 +734,22 @@ export function processThreadViewPost(threadViewPost: any, indentLevel: number):
     output += `${indent}<post ${postAttrs}>\n`;
     
     // Add content, using facetsToMarkdown to properly handle links, mentions, hashtags
-    output += `${indent}  <content>\n${indent}    ${facetsToMarkdown(record.text || '', record.facets)}\n${indent}  </content>\n`;
+    output += `${indent}  <content>\n${indent}    ${facetsToContent(record.text || '', record.facets)}\n${indent}  </content>\n`;
     
     // Add quoted post if present
     if (isQuote && post.embed && post.embed.record) {
       const quoted = post.embed.record;
       if (quoted.uri && quoted.author && quoted.author.handle) {
-        output += `${indent}  <quoted_post uri="${quoted.uri}" `;
-        output += `bsky_url="https://bsky.app/profile/${quoted.author.handle}/post/${quoted.uri.split('/').pop()}" `;
-        output += `author_name="${escapeXml(quoted.author.displayName || quoted.author.handle)}" `;
-        output += `author_handle="${quoted.author.handle}" `;
-        output += `posted_at="${new Date(quoted.indexedAt || Date.now()).toLocaleString()}">\n`;
+        output += `${indent}  <quoted_post ${xmlAttrs([
+          ['uri', quoted.uri],
+          ['bsky_url', `https://bsky.app/profile/${quoted.author.handle}/post/${quoted.uri.split('/').pop()}`],
+          ['author_name', quoted.author.displayName || quoted.author.handle],
+          ['author_handle', quoted.author.handle],
+          ['posted_at', new Date(quoted.indexedAt || Date.now()).toLocaleString()],
+        ])}>\n`;
         
         // Use facetsToMarkdown for quoted content as well
-        output += `${indent}    <content>\n${indent}      ${facetsToMarkdown((quoted.value && quoted.value.text) || '', (quoted.value && quoted.value.facets) || [])}\n${indent}    </content>\n`;
+        output += `${indent}    <content>\n${indent}      ${facetsToContent((quoted.value && quoted.value.text) || '', (quoted.value && quoted.value.facets) || [])}\n${indent}    </content>\n`;
         
         // Add engagement metrics for quoted post
         if (quoted.likeCount || quoted.repostCount || quoted.replyCount) {
@@ -683,10 +771,10 @@ export function processThreadViewPost(threadViewPost: any, indentLevel: number):
           if (!image) continue;
           output += `${indent}  <embed type="image">\n`;
           if (image.alt) {
-            output += `${indent}    Image description: "${escapeXml(image.alt)}"\n`;
+            output += `${indent}    Image description: "${escapeText(image.alt)}"\n`;
           }
           if (image.fullsize || image.thumb) {
-            output += `${indent}    URL: ${image.fullsize || image.thumb}\n`;
+            output += `${indent}    URL: ${escapeText(image.fullsize || image.thumb)}\n`;
           }
           output += `${indent}  </embed>\n`;
         }
@@ -695,16 +783,16 @@ export function processThreadViewPost(threadViewPost: any, indentLevel: number):
       else if (post.embed.$type === 'app.bsky.embed.external#view' && post.embed.external) {
         output += `${indent}  <embed type="link">\n`;
         if (post.embed.external.title) {
-          output += `${indent}    Title: "${escapeXml(post.embed.external.title)}"\n`;
+          output += `${indent}    Title: "${escapeText(post.embed.external.title)}"\n`;
         }
         if (post.embed.external.uri) {
-          output += `${indent}    URL: ${post.embed.external.uri}\n`;
+          output += `${indent}    URL: ${escapeText(post.embed.external.uri)}\n`;
         }
         if (post.embed.external.description) {
-          output += `${indent}    Description: "${escapeXml(post.embed.external.description)}"\n`;
+          output += `${indent}    Description: "${escapeText(post.embed.external.description)}"\n`;
         }
         if (post.embed.external.thumb) {
-          output += `${indent}    Thumbnail: ${post.embed.external.thumb}\n`;
+          output += `${indent}    Thumbnail: ${escapeText(post.embed.external.thumb)}\n`;
         }
         output += `${indent}  </embed>\n`;
       }
@@ -712,13 +800,13 @@ export function processThreadViewPost(threadViewPost: any, indentLevel: number):
       else if (post.embed.$type === 'app.bsky.embed.video#view' && post.embed.video) {
         output += `${indent}  <embed type="video">\n`;
         if (post.embed.video.alt) {
-          output += `${indent}    Video description: ${escapeXml(post.embed.video.alt)}\n`;
+          output += `${indent}    Video description: ${escapeText(post.embed.video.alt)}\n`;
         }
         if (post.embed.video.thumb) {
-          output += `${indent}    Thumbnail: ${post.embed.video.thumb}\n`;
+          output += `${indent}    Thumbnail: ${escapeText(post.embed.video.thumb)}\n`;
         }
         if (post.embed.video.url) {
-          output += `${indent}    URL: ${post.embed.video.url}\n`;
+          output += `${indent}    URL: ${escapeText(post.embed.video.url)}\n`;
         }
         output += `${indent}  </embed>\n`;
       }
