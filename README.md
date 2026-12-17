@@ -97,7 +97,7 @@ You can test the bluesky tools directly without connecting to an LLM via the ama
 bunx @modelcontextprotocol/inspector bun src/index.ts
 ```
 
-Navigate to the local URL provided in your terminal, and then set your BLUESKY_IDENTIFIER, BLUESKY_APP_PASSWORD, and BLUESKY_SERVICE_URL environment variables from the panel on the left. Try the get-timeline tool to see the most recent posts from your home timeline. 
+Navigate to the local URL provided in your terminal, and then set your BLUESKY_IDENTIFIER, BLUESKY_APP_PASSWORD, and BLUESKY_SERVICE_URL environment variables from the panel on the left. Try the get-timeline-posts tool to see the most recent posts from your home timeline. 
 
 ## MCP Client Configuration 
 

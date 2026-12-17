@@ -4,6 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Agent } from "@atproto/api";
 import { registerTools, AgentProvider } from "../src/tools.js";
+import { registerPrompts } from "../src/prompts.js";
 import { parsePostUri } from "../src/utils.js";
 
 // These tests assert on post URIs and pagination text, never on the exact
@@ -100,9 +101,10 @@ function toolTarget(tool: PostTool): Record<string, unknown> {
   }
 }
 
-async function harness(provider: AgentProvider) {
+async function harness(provider: AgentProvider, withPrompts = false) {
   const server = new McpServer({ name: "test", version: "0.0.0" });
   registerTools(server, provider);
+  if (withPrompts) registerPrompts(server);
   const client = new Client({ name: "test-client", version: "0.0.0" });
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverT), client.connect(clientT)]);
@@ -515,6 +517,38 @@ async function testConvertUrlWithDid() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Bug 4: the timeline prompt names a real tool with valid arguments
+
+async function testTimelinePromptMatchesToolSchema() {
+  const items = makeItems(80);
+  const limits: number[] = [];
+  const { client, close } = await harness(() => makeAgentFor("get-timeline-posts", makePager(items, limits)), true);
+  try {
+    const prompt = await client.getPrompt({ name: "summarize-timeline", arguments: {} });
+    const text = (prompt.messages[0].content as any).text as string;
+    const m = /Use the "([^"]+)" tool with arguments (\{[^}]*\})/.exec(text);
+    assert.ok(m, `prompt should name a tool and its JSON arguments:\n${text}`);
+    const [, toolName, argsJson] = m;
+    const args = JSON.parse(argsJson);
+
+    const { tools } = await client.listTools();
+    const tool = tools.find(t => t.name === toolName);
+    assert.ok(tool, `prompt names "${toolName}", which is not a registered tool`);
+    const props = tool.inputSchema.properties ?? {};
+    for (const key of Object.keys(args)) {
+      assert.ok(key in props, `prompt passes "${key}", which ${toolName} does not accept`);
+    }
+    for (const key of tool.inputSchema.required ?? []) {
+      assert.ok(key in args, `prompt omits required argument "${key}" of ${toolName}`);
+    }
+    // The server's own validation is the final word on the values.
+    textOf(await client.callTool({ name: toolName, arguments: args }));
+  } finally {
+    await close();
+  }
+}
+
 async function main() {
   const cases: Array<[string, () => Promise<void>]> = [
     ["count mode: walking cursors shows every post once (all four tools)", testCountModeWalkSeesEveryPost],
@@ -534,6 +568,7 @@ async function main() {
     ["parsePostUri accepts any DID method, strictly", testParsePostUri],
     ["get-post-thread accepts did:web authors", testPostThreadAcceptsDidWeb],
     ["convert-url-to-uri accepts DIDs in the URL", testConvertUrlWithDid],
+    ["timeline prompt names a real tool with valid arguments", testTimelinePromptMatchesToolSchema],
   ];
 
   let failed = 0;
