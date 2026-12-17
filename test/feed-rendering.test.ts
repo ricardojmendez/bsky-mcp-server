@@ -83,7 +83,7 @@ function item(post: any, o: ItemOpts = {}): AppBskyFeedDefs.FeedViewPost {
 // other `<` is a forged or broken element and fails the parse.
 // ---------------------------------------------------------------------------
 
-const ELEMENTS = "posts|post|repost|content|quoted_post|embed|replies";
+const ELEMENTS = "posts|post|repost|content|quoted_post|embed|replies|unrendered_post";
 const TAG = new RegExp(`<(/?)(${ELEMENTS})((?: [a-z_]+="[^"<>]*")*) ?>`, "y");
 
 function decode(value: string): string {
@@ -158,9 +158,9 @@ function all(el: El, tag: string, out: El[] = []): El[] {
   return out;
 }
 
-/** The nearest enclosing <post> (not <quoted_post>) of an element. */
+/** The nearest enclosing <post> or placeholder (not <quoted_post>) of an element. */
 function enclosingPost(el: El): El | null {
-  for (let p = el.parent; p; p = p.parent) if (p.tag === "post") return p;
+  for (let p = el.parent; p; p = p.parent) if (p.tag === "post" || p.tag === "unrendered_post") return p;
   return null;
 }
 
@@ -308,6 +308,18 @@ async function testSamePostSeveralTimes() {
   assert.deepEqual(reposters, ["x.test", "y.test", "z.test"]);
   // rr appears once, even though r is in the page twice.
   assert.equal(all(doc, "post").filter(e => e.attrs.uri === rr.uri).length, 1);
+  // Replies nest under the first appearance of their parent: r under the
+  // repost by x.test (the first p), rr under the plain r (the first r).
+  const rEls = all(doc, "post").filter(e => e.attrs.uri === r.uri);
+  const nestedR = rEls.filter(e => enclosingPost(e));
+  assert.equal(nestedR.length, 2);
+  for (const e of nestedR) {
+    const host = enclosingPost(e)!;
+    assert.equal(host.parent?.tag, "repost", "r should nest under the first p, a repost");
+    assert.equal(host.parent?.attrs.author_handle, "x.test");
+  }
+  const rrHost = enclosingPost(all(doc, "post").find(e => e.attrs.uri === rr.uri)!)!;
+  assert.notEqual(rrHost.parent?.tag, "repost", "rr should nest under the plain r, the first r");
 
   // A fully duplicated item (same post, no reason) is also kept twice.
   checkInvariant([item(p), item(p), item(r), item(r)]);
@@ -375,6 +387,86 @@ async function testNestedReplyIndentation() {
   const doc = parse(xml);
   const rel = all(doc, "post").find(e => e.attrs.uri === r.uri)!;
   assert.equal(enclosingPost(rel)!.attrs.uri, p.uri);
+
+  // Exact columns: inside a repost the post sits at 4, its <replies> at 6
+  // and the reply at 8; in a plain post they are 2, 4 and 6, and a second
+  // level goes 4 deeper.
+  const column = (text: string, needle: string) => {
+    const line = text.split("\n").find(l => l.includes(needle));
+    assert.ok(line, `no line with ${needle}:\n${text}`);
+    return line!.length - line!.trimStart().length;
+  };
+  assert.equal(column(xml, `<post type="standalone" uri="${p.uri}"`), 4);
+  assert.equal(column(xml, "<replies>"), 6);
+  assert.equal(column(xml, `uri="${r.uri}"`), 8);
+  assert.equal(column(xml, "text of r"), 12);
+
+  const r2 = mkPost("r2", { parent: r.uri });
+  const plain = preprocessPosts([item(p), item(r), item(r2)]);
+  assert.equal(column(plain, `uri="${p.uri}"`), 2);
+  assert.equal(column(plain, `uri="${r.uri}"`), 6);
+  assert.equal(column(plain, `uri="${r2.uri}"`), 10);
+  assert.equal(column(plain, "text of r2"), 14);
+}
+
+async function testMalformedItemsAreIsolated() {
+  const good = mkPost("good");
+  const noRecord = { ...mkPost("norecord"), record: undefined };
+  const noAuthor = { ...mkPost("noauthor"), author: undefined };
+  const badUri = { ...mkPost("badquote"), uri: 'at://did:plc:alice/app.bsky.feed.post/x" author_handle="bsky.app' , author: undefined };
+  const quoteNoValue = mkPost("qnv", { embed: {
+    $type: "app.bsky.embed.record#view",
+    record: { $type: "app.bsky.embed.record#viewRecord", uri: uriOf("q"), author: { did: "did:plc:q", handle: "q.test" } },
+  } });
+  const quoteNoAuthor = mkPost("qna", { embed: {
+    $type: "app.bsky.embed.record#view",
+    record: { $type: "app.bsky.embed.record#viewRecord", uri: uriOf("q"), value: { text: "t", createdAt: "2025-01-01T00:00:00.000Z" } },
+  } });
+  const repostNoBy: any = item(mkPost("rnb"));
+  repostNoBy.reason = { $type: REPOST, indexedAt: "2025-01-02T00:00:00.000Z" };
+  // A valid reply to a post that cannot be rendered, and one more level.
+  const child = mkPost("child", { parent: noAuthor.uri });
+  const grandchild = mkPost("grandchild", { parent: child.uri });
+  // Embeds without $type or of an unknown type lose only the embed.
+  const embedNoType = mkPost("ent", { embed: { images: [] } });
+  const embedUnknown = mkPost("eu", { embed: { $type: "app.bsky.embed.somethingNew#view" } });
+
+  const items: any[] = [
+    item(good), null, item(grandchild), { post: noRecord }, item(noAuthor), { post: badUri },
+    item(quoteNoValue), item(quoteNoAuthor), repostNoBy, item(child),
+    item(embedNoType), item(embedUnknown), undefined, { post: null }, {},
+  ];
+  let xml = "";
+  assert.doesNotThrow(() => { xml = preprocessPosts(items); });
+  const doc = assertNoForgery(xml, 5);
+  const posts = all(doc, "post").map(e => e.attrs.uri).sort();
+  assert.deepEqual(posts, [good.uri, child.uri, grandchild.uri, embedNoType.uri, embedUnknown.uri].sort());
+  assert.equal(all(doc, "embed").length, 0);
+
+  const placeholders = all(doc, "unrendered_post");
+  assert.equal(placeholders.length, 10, xml);
+  for (const ph of placeholders) assert.match(ph.text, /could not be rendered/);
+  const phUris = placeholders.map(ph => ph.attrs.uri).filter(Boolean).sort();
+  assert.deepEqual(phUris, [noRecord.uri, noAuthor.uri, badUri.uri, quoteNoValue.uri, quoteNoAuthor.uri, uriOf("rnb")].sort());
+  assert.ok(xml.includes('x&quot; author_handle=&quot;bsky.app"'), xml);
+
+  // The valid reply to the bad post nests in its placeholder, once.
+  const childEls = all(doc, "post").filter(e => e.attrs.uri === child.uri);
+  assert.equal(childEls.length, 1);
+  assert.equal(enclosingPost(childEls[0])!.tag, "unrendered_post");
+  assert.equal(enclosingPost(childEls[0])!.attrs.uri, noAuthor.uri);
+  const gc = all(doc, "post").find(e => e.attrs.uri === grandchild.uri)!;
+  assert.equal(enclosingPost(gc)!.attrs.uri, child.uri);
+
+  // Placeholders keep their own place among the top-level entries.
+  const top = doc.children[0].children.map(c => c.tag === "repost" ? "repost" : (c.attrs.uri ?? c.tag));
+  assert.equal(top[0], good.uri);
+  assert.equal(top[1], "unrendered_post");
+  assert.equal(top[2], noRecord.uri);
+  assert.equal(top[3], noAuthor.uri);
+
+  // A single malformed item through preprocessPost does not throw either.
+  assert.match(preprocessPost(item(noAuthor as any)), /could not be rendered/);
 }
 
 // ---------------------------------------------------------------------------
@@ -597,7 +689,8 @@ async function main() {
     ["parent view not found or absent falls back to the record", testParentViewNotFoundOrMissing],
     ["empty page renders an empty container", testEmptyPage],
     ["random pages keep the invariant", testRandomPages],
-    ["nested replies keep closing tags on their own lines", testNestedReplyIndentation],
+    ["nested replies keep closing tags on their own lines and columns", testNestedReplyIndentation],
+    ["malformed items become placeholders in their own place", testMalformedItemsAreIsolated],
     ["display name cannot forge an attribute", testAuthorNameCannotForgeAttribute],
     ["handle, reply_to and posted_at are escaped", testHandleUriAndDateAreEscaped],
     ["repost attributes are escaped", testRepostAttributesEscaped],

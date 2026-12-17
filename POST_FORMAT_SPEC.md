@@ -66,6 +66,13 @@ A page of a feed (timeline, author feed, custom feed, list, likes, search result
 - A reply whose parent does not appear anywhere in the output carries `parent_shown="false"`: it is shown without the post it answers, which `reply_to` still names. This covers a parent or root outside the page, a gap in the middle of a chain, and a parent that is blocked or deleted.
 - Each repost is its own `<repost>` entry with its own reposter, even when the same post also appears as an original or in other reposts.
 - Malformed data that makes replies point at each other in a loop is cut at the earliest item of the loop in feed order, which becomes a top-level entry carrying the rest.
+- An item that cannot be rendered (malformed data, such as a post without a record or author) is replaced, in its own place, by a placeholder that says so and names the post when its URI can be read. Replies to it still nest inside the placeholder, and the rest of the page renders normally:
+  ```xml
+  <unrendered_post uri="at://...">
+    This post could not be rendered.
+  </unrendered_post>
+  ```
+- An embed without a type, or of a type the formatter does not know, is left out; the post itself still renders.
 
 ## Complete Specification Example
 

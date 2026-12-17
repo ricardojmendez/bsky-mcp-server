@@ -149,15 +149,50 @@ function determinePostType(post: AppBskyFeedDefs.PostView, reason?: AppBskyFeedD
  * which carry no `reply` view at all.
  */
 function parentUriOf(feedItem: AppBskyFeedDefs.FeedViewPost): string | undefined {
-  const record = feedItem.post.record as AppBskyFeedPost.Record;
-  if (!record?.reply) return undefined;
-  const recordUri = (record.reply as any).parent?.uri;
+  // Read defensively: a malformed item must not break the arrangement of the
+  // rest of the page.
+  const item = feedItem as any;
+  if (!item?.post?.record?.reply) return undefined;
+  const recordUri = item.post.record.reply.parent?.uri;
   if (typeof recordUri === 'string' && recordUri) return recordUri;
-  const parent = feedItem.reply?.parent;
-  if (parent && parent.$type === 'app.bsky.feed.defs#postView') {
-    return (parent as AppBskyFeedDefs.PostView).uri;
+  const parent = item.reply?.parent;
+  if (parent?.$type === 'app.bsky.feed.defs#postView' && typeof parent.uri === 'string' && parent.uri) {
+    return parent.uri;
   }
   return undefined;
+}
+
+/**
+ * The URI of a feed item's post, or undefined when the item has none that
+ * can be read (malformed data).
+ */
+function itemUri(feedItem: AppBskyFeedDefs.FeedViewPost): string | undefined {
+  const uri = (feedItem as any)?.post?.uri;
+  return typeof uri === 'string' && uri ? uri : undefined;
+}
+
+/**
+ * Stand-in for an item that could not be rendered, at the item's own place.
+ * It says so, names the post when its URI is readable, and still carries the
+ * replies that nest under it, so a malformed post hides nothing but itself.
+ */
+function formatUnrenderable(feedItem: AppBskyFeedDefs.FeedViewPost, replies?: string[]): string {
+  const uri = itemUri(feedItem);
+  const attrs = uri ? ` ${xmlAttrs([['uri', uri]])}` : '';
+  return `  <unrendered_post${attrs}>\n    This post could not be rendered.\n${formatRepliesSection(replies, '    ')}  </unrendered_post>`;
+}
+
+/**
+ * `formatPost`, with any failure on malformed data turned into the
+ * `formatUnrenderable` placeholder instead of an exception.
+ */
+function formatPostOrPlaceholder(feedItem: AppBskyFeedDefs.FeedViewPost, context: FeedPostContext = {}): string {
+  try {
+    return formatPost(feedItem, context);
+  } catch (error) {
+    console.error(`Could not render feed item ${itemUri(feedItem) ?? '(no uri)'}: ${error instanceof Error ? error.message : String(error)}`);
+    return formatUnrenderable(feedItem, context.replies);
+  }
 }
 
 /**
@@ -306,7 +341,9 @@ function formatPost(feedItem: AppBskyFeedDefs.FeedViewPost, context: FeedPostCon
 function formatEmbeds(post: AppBskyFeedDefs.PostView, indentation: string = ''): string {
   let result = '';
   
-  if (post.embed) {
+  // An embed without a $type, or of a type not handled below, renders as
+  // nothing; the rest of the post is unaffected.
+  if (post.embed && typeof post.embed.$type === 'string') {
     // Images
     if (post.embed.$type === 'app.bsky.embed.images#view') {
       const imagesEmbed = post.embed as AppBskyEmbedImages.View;
@@ -370,12 +407,13 @@ function arrangeFeed(feedItems: AppBskyFeedDefs.FeedViewPost[]): { roots: number
   const count = feedItems.length;
   const firstIndexByUri = new Map<string, number>();
   feedItems.forEach((feedItem, index) => {
-    if (!firstIndexByUri.has(feedItem.post.uri)) firstIndexByUri.set(feedItem.post.uri, index);
+    const uri = itemUri(feedItem);
+    if (uri && !firstIndexByUri.has(uri)) firstIndexByUri.set(uri, index);
   });
 
   const parentOf = feedItems.map(feedItem => {
     const parentUri = parentUriOf(feedItem);
-    if (!parentUri || parentUri === feedItem.post.uri) return -1;
+    if (!parentUri || parentUri === itemUri(feedItem)) return -1;
     return firstIndexByUri.get(parentUri) ?? -1;
   });
 
@@ -414,18 +452,21 @@ function arrangeFeed(feedItems: AppBskyFeedDefs.FeedViewPost[]): { roots: number
  * Every item passed in is rendered exactly once. A reply whose parent is in
  * the page is nested in that post's `<replies>`; any other item is a
  * top-level entry at its own position in the feed, and a reply among them
- * whose parent is nowhere in the output carries `parent_shown="false"`.
+ * whose parent is nowhere in the output carries `parent_shown="false"`. An
+ * item that cannot be rendered becomes an `<unrendered_post>` placeholder.
  */
 export function preprocessPosts(feedItems: AppBskyFeedDefs.FeedViewPost[]): string {
   let result = '<posts>\n';
   
   const { roots, children } = arrangeFeed(feedItems);
-  const presentUris = new Set(feedItems.map(feedItem => feedItem.post.uri));
+  const presentUris = new Set(feedItems.map(itemUri).filter(uri => uri !== undefined));
   
+  // An item that cannot be rendered becomes a placeholder in its own place;
+  // its replies, rendered first, still nest inside that placeholder.
   const render = (index: number): string => {
     const feedItem = feedItems[index];
     const parentUri = parentUriOf(feedItem);
-    return formatPost(feedItem, {
+    return formatPostOrPlaceholder(feedItem, {
       parentShown: parentUri !== undefined && presentUris.has(parentUri),
       replies: children[index].map(render),
     });
@@ -443,7 +484,7 @@ export function preprocessPosts(feedItems: AppBskyFeedDefs.FeedViewPost[]): stri
 
 // For backward compatibility
 export function preprocessPost(feedItem: AppBskyFeedDefs.FeedViewPost): string {
-  return formatPost(feedItem);
+  return formatPostOrPlaceholder(feedItem);
 }
 
 // For backward compatibility
