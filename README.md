@@ -134,15 +134,23 @@ bun run start:remote
 
 Environment variables for remote mode:
 
-- `MCP_HOST` (default `127.0.0.1`)
+- `MCP_HOST` (default `127.0.0.1`; must be a loopback address: `127.0.0.1` or another `127.x.x.x`, `::1`, or `localhost`. The server refuses to start otherwise)
 - `MCP_PORT` (default `3333`)
 - `MCP_PATH` (default `/mcp`)
-- `MCP_CORS_ORIGIN` (default `*`)
-- `MCP_ENABLE_DNS_REBINDING_PROTECTION` (`true`/`false`, default `false`)
-- `MCP_ALLOWED_HOSTS` (comma-separated host allowlist; used when DNS rebinding protection is enabled)
-- `MCP_ALLOWED_ORIGINS` (comma-separated origin allowlist; used when DNS rebinding protection is enabled)
+- `MCP_ALLOWED_HOSTS` (comma-separated extra `Host` header values to accept, as `hostname` for any port or `hostname:port`; loopback hosts are always accepted. No wildcards)
+- `MCP_ALLOWED_ORIGINS` (comma-separated extra browser origins to accept, matched exactly, e.g. `https://app.example`; loopback origins on any port are always accepted. No wildcards)
 - `MCP_DISABLE_OUTPUT_SANITIZATION` (`true` to disable HTTP output sanitization; by default remote mode removes `$schema`, `$id`, `$comment`, and `additionalProperties` from JSON responses)
 - `MCP_DEBUG` (`true` to enable verbose debug logging to stderr)
+
+`MCP_CORS_ORIGIN` and `MCP_ENABLE_DNS_REBINDING_PROTECTION` are no longer used: the checks below are always on. If either is still set, the server prints a warning at startup and ignores it.
+
+Remote mode only accepts requests from the machine it runs on. Every request, on every path, gets `403` unless all of these hold:
+
+- the connection comes from a loopback address;
+- the `Host` header names a loopback host (`localhost`, `127.x.x.x`, `[::1]`, any port) or an entry in `MCP_ALLOWED_HOSTS`;
+- there is no `Origin` header (non-browser clients such as Osaurus send none), or it is an `http`/`https` loopback origin on any port (such as the MCP Inspector), or an entry in `MCP_ALLOWED_ORIGINS`.
+
+CORS responses echo the accepted `Origin`; there is no `*`. To serve the tools to other machines, use the OAuth server instead (`bun run start:oauth`).
 
 You can also send Bluesky auth values in request headers for remote mode:
 
@@ -177,6 +185,8 @@ To use this MCP server, you need to create an app password for your Bluesky acco
 
 - This server stores your session information in memory only and does not share it with the MCP client.
 - The MCP client only has access to the tools, not to your authentication or app password
+- Remote (HTTP) mode falls back to the Bluesky credentials in its environment when a request sends none, so it only accepts requests from this machine: a loopback peer, a loopback `Host` header (against DNS rebinding) and either no `Origin` or a loopback one (against web sites open in your browser; pages served from your own machine, such as a dev server, are accepted). `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS` add exact entries. Don't put it behind a reverse proxy, tunnel or port forward: those connect from loopback, so they can let other machines in. It will not start on a non-loopback `MCP_HOST`; use the OAuth server to serve remotely.
+- Any process on the same machine can still use remote mode as you, so run it only on a machine you trust.
 
 ## License
 
