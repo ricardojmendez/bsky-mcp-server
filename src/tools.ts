@@ -118,7 +118,7 @@ async function fetchFeedPages(
   while (pagesFetched < opts.maxPages && posts.length < MAX_TOTAL_POSTS) {
     const limit = useHoursLimit
       ? MAX_PAGE_LIMIT
-      : Math.min(MAX_PAGE_LIMIT, opts.count - posts.length);
+      : Math.min(MAX_PAGE_LIMIT, Math.ceil(opts.count - posts.length));
     const page = await tryFetchPage(() => fetchPage(limit, nextCursor));
     if (!page.ok) {
       failedError = page.error;

@@ -62,7 +62,7 @@ interface PagerOptions {
  */
 function makePager(items: FeedItem[], limits: number[], opts: PagerOptions = {}) {
   return async ({ limit, cursor }: { limit?: number; cursor?: string }) => {
-    const effective = limit ?? 50;
+    const effective = Math.trunc(limit ?? 50); // the client truncates integer params
     if (effective > 100 || effective < 1) {
       throw new XRPCError(400, "InvalidRequest", `limit ${effective} out of range`);
     }
@@ -198,6 +198,26 @@ async function testCountModeRequestsOnlyWhatRemains() {
     assert.equal(new Set(text.match(URI_RE)).size, 150);
   } finally {
     await close();
+  }
+}
+
+async function testFractionalCountNeverAsksForZero() {
+  // 20 posts in, half a post is still wanted: the client would send limit=0,
+  // which the API rejects.
+  for (const tool of POST_TOOLS) {
+    const limits: number[] = [];
+    const agent = makeAgentFor(tool, makePager(makeItems(60), limits));
+    const { client, close } = await harness(() => agent);
+    try {
+      const text = textOf(await client.callTool({
+        name: tool,
+        arguments: { ...toolTarget(tool), count: 20.5, type: "posts" },
+      }));
+      assert.doesNotMatch(text, /failed to load/, `${tool}: no page should fail`);
+      assert.deepEqual(limits, [21], `${tool}: a fractional count rounds up`);
+    } finally {
+      await close();
+    }
   }
 }
 
@@ -897,6 +917,7 @@ async function main() {
   const cases: Array<[string, () => Promise<void>]> = [
     ["count mode: walking cursors shows every post once (all four tools)", testCountModeWalkSeesEveryPost],
     ["count mode: requests min(100, remaining) per page", testCountModeRequestsOnlyWhatRemains],
+    ["count mode: a fractional count never asks for zero posts", testFractionalCountNeverAsksForZero],
     ["count mode: server-side filter with short pages", testServerFilterShortPages],
     ["count mode: server returning more than asked", testServerReturnsMoreThanAsked],
     ["empty page with a cursor hands the cursor back", testEmptyPageWithCursorKeepsCursor],
