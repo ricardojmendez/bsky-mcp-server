@@ -1,0 +1,419 @@
+import assert from "node:assert/strict";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Agent } from "@atproto/api";
+import { registerTools, AgentProvider } from "../src/tools.js";
+
+// These tests assert on post URIs and pagination text, never on the exact
+// markup preprocessPosts produces, so they keep holding when the feed
+// renderer changes. Fixture posts are plain, non-reply posts unless a test
+// needs the server to filter some out.
+
+const AUTHOR_DID = "did:plc:author";
+const URI_RE = /at:\/\/did:plc:author\/app\.bsky\.feed\.post\/p\d+/g;
+const NOW = Date.now();
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+
+function postUri(i: number): string {
+  return `at://${AUTHOR_DID}/app.bsky.feed.post/p${i}`;
+}
+
+type FeedItem = any;
+
+function makePost(i: number, createdAt: string, extra: Record<string, unknown> = {}): FeedItem {
+  return {
+    post: {
+      uri: postUri(i),
+      cid: `cid${i}`,
+      author: { did: AUTHOR_DID, handle: "author.test", displayName: "Author" },
+      record: { $type: "app.bsky.feed.post", text: `post number ${i}`, createdAt, ...extra },
+      indexedAt: createdAt,
+      likeCount: 0,
+      replyCount: 0,
+      repostCount: 0,
+    },
+  };
+}
+
+/** n posts, newest first, `stepMs` apart. */
+function makeItems(n: number, stepMs = MINUTE): FeedItem[] {
+  return Array.from({ length: n }, (_, i) =>
+    makePost(i, new Date(NOW - 30 * 1000 - i * stepMs).toISOString()));
+}
+
+interface PagerOptions {
+  /** Server-side filter: items it rejects are dropped from the page, but the cursor still advances past them. */
+  keep?: (item: FeedItem, index: number) => boolean;
+  /** Return this many items beyond the requested limit. */
+  overReturn?: number;
+}
+
+/**
+ * Fake XRPC list endpoint. Cursor is the offset into `items`. Like the real
+ * AppView, it rejects limit > 100 with an error.
+ */
+function makePager(items: FeedItem[], limits: number[], opts: PagerOptions = {}) {
+  return async ({ limit, cursor }: { limit?: number; cursor?: string }) => {
+    const effective = limit ?? 50;
+    if (effective > 100 || effective < 1) {
+      throw new Error(`400 InvalidRequest: limit ${effective} out of range`);
+    }
+    limits.push(effective);
+    const start = cursor ? Number(cursor) : 0;
+    const end = Math.min(items.length, start + effective + (opts.overReturn ?? 0));
+    const window = items.slice(start, end).map((item, k) => ({ item, index: start + k }));
+    const feed = window.filter(({ item, index }) => !opts.keep || opts.keep(item, index)).map(w => w.item);
+    return { success: true, data: { feed, cursor: end < items.length ? String(end) : undefined } };
+  };
+}
+
+type PostTool = "get-timeline-posts" | "get-feed-posts" | "get-list-posts" | "get-user-posts";
+const POST_TOOLS: PostTool[] = ["get-timeline-posts", "get-feed-posts", "get-list-posts", "get-user-posts"];
+
+function makeAgentFor(tool: PostTool, pager: ReturnType<typeof makePager>): Agent {
+  const fake: any = {
+    did: "did:plc:me",
+    getProfile: async () => ({ success: true, data: { did: AUTHOR_DID, handle: "author.test" } }),
+    getTimeline: pager,
+    app: { bsky: {
+      feed: {
+        getFeed: pager,
+        getListFeed: pager,
+        getAuthorFeed: pager,
+        getFeedGenerator: async () => ({ success: true, data: { view: {} } }),
+      },
+      graph: { getList: async () => ({ success: true, data: { list: {}, items: [] } }) },
+    } },
+  };
+  return fake as Agent;
+}
+
+function toolTarget(tool: PostTool): Record<string, unknown> {
+  switch (tool) {
+    case "get-feed-posts": return { feed: "at://did:plc:gen/app.bsky.feed.generator/x" };
+    case "get-list-posts": return { list: "at://did:plc:owner/app.bsky.graph.list/x" };
+    case "get-user-posts": return { user: "author.test" };
+    default: return {};
+  }
+}
+
+async function harness(provider: AgentProvider) {
+  const server = new McpServer({ name: "test", version: "0.0.0" });
+  registerTools(server, provider);
+  const client = new Client({ name: "test-client", version: "0.0.0" });
+  const [clientT, serverT] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverT), client.connect(clientT)]);
+  return { client, close: async () => { await client.close(); await server.close(); } };
+}
+
+function textOf(result: any): string {
+  assert.equal(result.isError, undefined, `tool returned an error: ${result.content?.[0]?.text}`);
+  return result.content[0].text as string;
+}
+
+function nextCursorOf(text: string): string | undefined {
+  const m = /Next Cursor: (.*)/.exec(text);
+  assert.ok(m, `response has no pagination block:\n${text.slice(0, 400)}`);
+  return m[1] === "none" ? undefined : m[1];
+}
+
+function hasMoreOf(text: string): boolean {
+  const m = /Has More: (true|false)/.exec(text);
+  assert.ok(m, `response has no Has More line:\n${text.slice(0, 400)}`);
+  return m[1] === "true";
+}
+
+/**
+ * Call the tool, then follow Next Cursor until Has More is false. Returns
+ * every URI shown, in order, counting a URI once per response it appears in.
+ */
+async function walk(client: Client, name: string, args: Record<string, unknown>, maxCalls = 50) {
+  const seen: string[] = [];
+  const responses: string[] = [];
+  let cursor: string | undefined;
+  for (let call = 0; call < maxCalls; call++) {
+    const result = await client.callTool({ name, arguments: cursor ? { ...args, cursor } : args });
+    const text = textOf(result);
+    responses.push(text);
+    seen.push(...new Set(text.match(URI_RE) ?? []));
+    const next = nextCursorOf(text);
+    assert.equal(hasMoreOf(text), Boolean(next), "Has More must agree with Next Cursor");
+    if (!next) return { seen, responses };
+    assert.notEqual(next, cursor, "cursor must advance");
+    cursor = next;
+  }
+  throw new Error(`${name} did not finish within ${maxCalls} calls`);
+}
+
+function assertEachOnce(seen: string[], expected: string[], label: string) {
+  const dupes = seen.filter((u, i) => seen.indexOf(u) !== i);
+  assert.deepEqual(dupes, [], `${label}: posts shown more than once`);
+  const missing = expected.filter(u => !seen.includes(u));
+  assert.deepEqual(missing.slice(0, 10), [], `${label}: ${missing.length} posts never shown`);
+  const extra = seen.filter(u => !expected.includes(u));
+  assert.deepEqual(extra, [], `${label}: unexpected posts shown`);
+}
+
+// ---------------------------------------------------------------------------
+// Bug 1: paging
+
+async function testCountModeWalkSeesEveryPost() {
+  const items = makeItems(250);
+  const expected = items.map(i => i.post.uri);
+  for (const tool of POST_TOOLS) {
+    for (const [count, maxPages] of [[20, 1], [150, 5], [250, 2], [500, 5]] as const) {
+      const limits: number[] = [];
+      const { client, close } = await harness(() => makeAgentFor(tool, makePager(items, limits)));
+      try {
+        const { seen } = await walk(client, tool, { ...toolTarget(tool), count, type: "posts", maxPages });
+        assertEachOnce(seen, expected, `${tool} count=${count} maxPages=${maxPages}`);
+        assert.ok(limits.every(l => l <= Math.min(100, count)),
+          `${tool}: page limit must be min(100, remaining); got ${limits.join(",")}`);
+      } finally {
+        await close();
+      }
+    }
+  }
+}
+
+async function testCountModeRequestsOnlyWhatRemains() {
+  const items = makeItems(400);
+  const limits: number[] = [];
+  const { client, close } = await harness(() => makeAgentFor("get-timeline-posts", makePager(items, limits)));
+  try {
+    const text = textOf(await client.callTool({
+      name: "get-timeline-posts", arguments: { count: 150, type: "posts", maxPages: 5 },
+    }));
+    assert.deepEqual(limits, [100, 50]);
+    assert.equal(nextCursorOf(text), "150");
+    assert.equal(new Set(text.match(URI_RE)).size, 150);
+  } finally {
+    await close();
+  }
+}
+
+async function testServerFilterShortPages() {
+  // posts_no_replies is applied by the server: pages come back short, but
+  // the cursor advances past the replies it dropped.
+  const items = makeItems(330).map((item, i) => {
+    if (i % 3 === 1) {
+      item.post.record.reply = {
+        root: { uri: postUri(0), cid: "cid0" },
+        parent: { uri: postUri(i - 1), cid: `cid${i - 1}` },
+      };
+    }
+    return item;
+  });
+  const expected = items.filter((_, i) => i % 3 !== 1).map(i => i.post.uri);
+  for (const [count, maxPages] of [[20, 1], [50, 3], [200, 1]] as const) {
+    const limits: number[] = [];
+    const pager = makePager(items, limits, { keep: item => !item.post.record.reply });
+    const { client, close } = await harness(() => makeAgentFor("get-user-posts", pager));
+    try {
+      const { seen } = await walk(client, "get-user-posts",
+        { user: "author.test", count, type: "posts", maxPages, filter: "posts_no_replies" });
+      assertEachOnce(seen, expected, `filtered count=${count} maxPages=${maxPages}`);
+    } finally {
+      await close();
+    }
+  }
+}
+
+async function testServerReturnsMoreThanAsked() {
+  const items = makeItems(230);
+  const expected = items.map(i => i.post.uri);
+  const limits: number[] = [];
+  const { client, close } = await harness(() =>
+    makeAgentFor("get-feed-posts", makePager(items, limits, { overReturn: 7 })));
+  try {
+    const { seen } = await walk(client, "get-feed-posts",
+      { ...toolTarget("get-feed-posts"), count: 20, type: "posts", maxPages: 1 });
+    assertEachOnce(seen, expected, "over-returning server");
+  } finally {
+    await close();
+  }
+}
+
+async function testEmptyPageWithCursorKeepsCursor() {
+  // A page the server filtered down to nothing still carries a cursor; the
+  // response must hand it back instead of saying the feed is empty.
+  const items = makeItems(120);
+  const keep = (_: FeedItem, i: number) => i < 20 || i >= 60;
+  const expected = items.filter((it, i) => keep(it, i)).map(i => i.post.uri);
+  const limits: number[] = [];
+  const { client, close } = await harness(() =>
+    makeAgentFor("get-feed-posts", makePager(items, limits, { keep })));
+  try {
+    const { seen, responses } = await walk(client, "get-feed-posts",
+      { ...toolTarget("get-feed-posts"), count: 20, type: "posts", maxPages: 1 });
+    assertEachOnce(seen, expected, "empty page with cursor");
+    assert.ok(responses.some(r => (r.match(URI_RE) ?? []).length === 0),
+      "fixture should produce at least one empty page");
+  } finally {
+    await close();
+  }
+}
+
+async function testMissingCursorEndsWalk() {
+  const items = makeItems(30);
+  const limits: number[] = [];
+  const { client, close } = await harness(() => makeAgentFor("get-list-posts", makePager(items, limits)));
+  try {
+    const text = textOf(await client.callTool({
+      name: "get-list-posts", arguments: { ...toolTarget("get-list-posts"), count: 100, type: "posts", maxPages: 5 },
+    }));
+    assert.equal(limits.length, 1, "no request after a page without a cursor");
+    assert.equal(nextCursorOf(text), undefined);
+    assert.equal(hasMoreOf(text), false);
+  } finally {
+    await close();
+  }
+}
+
+async function testHoursModeStopsAtWindowStart() {
+  // One post every 10 minutes; 24 hours covers posts 0..143.
+  const items = makeItems(300, 10 * MINUTE);
+  const expected = items.slice(0, 144).map(i => i.post.uri);
+  for (const tool of POST_TOOLS) {
+    for (const maxPages of [1, 5]) {
+      const limits: number[] = [];
+      const { client, close } = await harness(() => makeAgentFor(tool, makePager(items, limits)));
+      try {
+        const { seen, responses } = await walk(client, tool, { ...toolTarget(tool), count: 24, type: "hours", maxPages });
+        assertEachOnce(seen, expected, `${tool} hours maxPages=${maxPages}`);
+        assert.ok(limits.every(l => l === 100), `hours mode pages of 100; got ${limits.join(",")}`);
+        assert.match(responses[responses.length - 1], /24-hour window/,
+          "final response says the time window was reached");
+      } finally {
+        await close();
+      }
+    }
+  }
+}
+
+async function testHoursModeTotalCapResumes() {
+  // 1000 posts a minute apart all fall inside 48 hours; the 500-post cap
+  // must stop on a page boundary and hand back a cursor that resumes there.
+  const items = makeItems(1000, MINUTE);
+  const expected = items.map(i => i.post.uri);
+  const limits: number[] = [];
+  const { client, close } = await harness(() => makeAgentFor("get-timeline-posts", makePager(items, limits)));
+  try {
+    const { seen, responses } = await walk(client, "get-timeline-posts", { count: 48, type: "hours", maxPages: 20 });
+    assertEachOnce(seen, expected, "hours mode total cap");
+    assert.equal(nextCursorOf(responses[0]), "500");
+  } finally {
+    await close();
+  }
+}
+
+async function testHoursModeRecentRepostOfOldPost() {
+  // A repost made now of a post written years ago sits at the end of the
+  // first page. Its age is the repost time, so it is shown and the window
+  // does not end there.
+  const items = makeItems(150, 10 * MINUTE);
+  const old = makePost(99, "2020-01-01T00:00:00.000Z");
+  old.reason = {
+    $type: "app.bsky.feed.defs#reasonRepost",
+    by: { did: "did:plc:friend", handle: "friend.test" },
+    indexedAt: items[99].post.record.createdAt,
+  };
+  items[99] = old;
+  const expected = items.slice(0, 144).map(i => i.post.uri);
+  const limits: number[] = [];
+  const { client, close } = await harness(() => makeAgentFor("get-timeline-posts", makePager(items, limits)));
+  try {
+    const { seen } = await walk(client, "get-timeline-posts", { count: 24, type: "hours", maxPages: 1 });
+    assertEachOnce(seen, expected, "repost at page end");
+  } finally {
+    await close();
+  }
+}
+
+async function testNotificationsWalk() {
+  const notifs = Array.from({ length: 230 }, (_, i) => ({
+    uri: postUri(i), cid: `cid${i}`, reason: "like", isRead: false,
+    indexedAt: new Date(NOW - i * MINUTE).toISOString(),
+    author: { did: `did:plc:u${i}`, handle: `u${i}.test` }, record: {},
+  }));
+  for (const overReturn of [0, 5]) {
+    const limits: number[] = [];
+    const pager = makePager(notifs as any, limits, { overReturn });
+    const listNotifications = async (args: any) => {
+      const r = await pager(args);
+      return { success: true, data: { notifications: r.data.feed, cursor: r.data.cursor } };
+    };
+    const agent = { app: { bsky: { notification: { listNotifications } } } } as unknown as Agent;
+    const { client, close } = await harness(() => agent);
+    try {
+      const { seen } = await walk(client, "get-notifications", { limit: 20, maxPages: 1 });
+      assertEachOnce(seen, notifs.map(n => n.uri), `notifications overReturn=${overReturn}`);
+    } finally {
+      await close();
+    }
+  }
+}
+
+async function testFollowersEmptyPageKeepsCursor() {
+  const limits: number[] = [];
+  const agent = {
+    getProfile: async () => ({ success: true, data: { did: AUTHOR_DID, handle: "author.test" } }),
+    app: { bsky: { graph: { getFollowers: async ({ limit, cursor }: any) => {
+      limits.push(limit);
+      return cursor
+        ? { success: true, data: { followers: [{ did: "did:plc:f1", handle: "f1.test" }], cursor: undefined } }
+        : { success: true, data: { followers: [], cursor: "c1" } };
+    } } } },
+  } as unknown as Agent;
+  const { client, close } = await harness(() => agent);
+  try {
+    const text = textOf(await client.callTool({
+      name: "get-followers", arguments: { user: "author.test", maxPages: 1 },
+    }));
+    assert.equal(nextCursorOf(text), "c1", "empty page must still report its cursor");
+    assert.equal(hasMoreOf(text), true);
+  } finally {
+    await close();
+  }
+}
+
+async function main() {
+  const cases: Array<[string, () => Promise<void>]> = [
+    ["count mode: walking cursors shows every post once (all four tools)", testCountModeWalkSeesEveryPost],
+    ["count mode: requests min(100, remaining) per page", testCountModeRequestsOnlyWhatRemains],
+    ["count mode: server-side filter with short pages", testServerFilterShortPages],
+    ["count mode: server returning more than asked", testServerReturnsMoreThanAsked],
+    ["empty page with a cursor hands the cursor back", testEmptyPageWithCursorKeepsCursor],
+    ["missing cursor ends the walk", testMissingCursorEndsWalk],
+    ["hours mode: stops at the window start (all four tools)", testHoursModeStopsAtWindowStart],
+    ["hours mode: 500-post cap resumes at the cursor", testHoursModeTotalCapResumes],
+    ["hours mode: recent repost of an old post", testHoursModeRecentRepostOfOldPost],
+    ["get-notifications: walk sees every notification once", testNotificationsWalk],
+    ["get-followers: empty page keeps its cursor", testFollowersEmptyPageKeepsCursor],
+  ];
+
+  let failed = 0;
+  for (const [name, fn] of cases) {
+    try {
+      await fn();
+      console.log(`ok - ${name}`);
+    } catch (err) {
+      failed += 1;
+      console.error(`FAIL - ${name}`);
+      console.error(err instanceof Error ? err.message : err);
+    }
+  }
+
+  if (failed > 0) {
+    console.error(`\n${failed} / ${cases.length} test(s) failed`);
+    process.exit(1);
+  }
+  console.log(`\n${cases.length} / ${cases.length} test(s) passed`);
+}
+
+main().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
