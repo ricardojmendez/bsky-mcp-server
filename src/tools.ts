@@ -712,7 +712,7 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
     "Get current trending topics on Bluesky",
     {
       limit: z.number().min(1).max(50).default(10).describe("Number of trending topics to fetch (1-50)"),
-      includeSuggested: z.boolean().default(false).describe("Whether to include suggested topics in addition to trending topics"),
+      includeSuggested: z.boolean().default(false).describe("Whether to include suggested topics in addition to trending topics. Suggested topics are always shown when nothing is trending."),
     },
     async ({ limit, includeSuggested }) => {
       const agent = getAgent();
@@ -730,35 +730,50 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
           return mcpErrorResponse("Failed to fetch trending topics.");
         }
 
-        const { topics, suggested } = response.data;
+        const trending: any[] = Array.isArray(response.data.topics) ? response.data.topics : [];
+        const suggested: any[] = Array.isArray(response.data.suggested) ? response.data.suggested : [];
 
-        if (!topics || topics.length === 0) {
+        if (trending.length === 0 && suggested.length === 0) {
           return mcpSuccessResponse("No trending topics found at this time.");
         }
 
-        // Format trending topics
-        const formattedTopics = topics.map((topic: any, index: number) => {
-          const startTime = new Date(topic.startTime).toLocaleString();
-          return `#${index + 1}: ${topic.topic}
-Post Count: ${topic.postCount} posts
-Started Trending: ${startTime}
-Feed Link: https://bsky.app${topic.link}
----`;
-        }).join("\n\n");
+        // This endpoint is unspecced and its fields change: postCount and
+        // startTime are no longer returned. Print only what is present.
+        const formatTopic = (topic: any, index: number): string => {
+          const lines = [`#${index + 1}: ${topic.displayName || topic.topic}`];
+          if (typeof topic.description === 'string' && topic.description) {
+            lines.push(`Description: ${topic.description}`);
+          }
+          if (typeof topic.postCount === 'number') {
+            lines.push(`Post Count: ${topic.postCount} posts`);
+          }
+          if (topic.startTime) {
+            const started = new Date(topic.startTime);
+            if (!Number.isNaN(started.getTime())) {
+              lines.push(`Started Trending: ${started.toLocaleString()}`);
+            }
+          }
+          if (typeof topic.link === 'string' && topic.link) {
+            const link = /^https?:\/\//.test(topic.link) ? topic.link : `https://bsky.app${topic.link}`;
+            lines.push(`Feed Link: ${link}`);
+          }
+          lines.push('---');
+          return lines.join("\n");
+        };
 
-        // Format suggested topics if requested
-        let suggestedContent = "";
-        if (includeSuggested && suggested && suggested.length > 0) {
-          const formattedSuggested = suggested.map((topic: any, index: number) => {
-            return `#${index + 1}: ${topic.topic}
-Feed Link: https://bsky.app${topic.link}
----`;
-          }).join("\n\n");
-
-          suggestedContent = `\n\n## Suggested Topics for Exploration\n\n${formattedSuggested}`;
+        const sections: string[] = [];
+        if (trending.length > 0) {
+          sections.push(`## Current Trending Topics on Bluesky\n\n${trending.map(formatTopic).join("\n\n")}`);
+        }
+        // Without trending topics, show the suggested ones rather than nothing.
+        if (suggested.length > 0 && (includeSuggested || trending.length === 0)) {
+          const heading = trending.length === 0
+            ? "## Suggested Topics on Bluesky\n\nNo topics are trending right now; these are suggested instead."
+            : "## Suggested Topics for Exploration";
+          sections.push(`${heading}\n\n${suggested.map(formatTopic).join("\n\n")}`);
         }
 
-        return mcpSuccessResponse(`## Current Trending Topics on Bluesky\n\n${formattedTopics}${suggestedContent}`);
+        return mcpSuccessResponse(sections.join("\n\n"));
       } catch (error) {
         return mcpErrorResponse(`Error fetching trending topics: ${error instanceof Error ? error.message : String(error)}`);
       }

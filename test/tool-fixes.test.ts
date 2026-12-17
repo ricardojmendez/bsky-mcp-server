@@ -379,6 +379,69 @@ async function testFollowersEmptyPageKeepsCursor() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Bug 2: get-trends
+
+function trendsAgent(data: any): Agent {
+  return { api: { app: { bsky: { unspecced: {
+    getTrendingTopics: async () => ({ success: true, data }),
+  } } } } } as unknown as Agent;
+}
+
+async function testTrendsCurrentShape() {
+  const { client, close } = await harness(() => trendsAgent({
+    topics: [
+      { topic: "raw-topic", displayName: "Nice Topic", description: "What it is about", link: "/profile/trending.bsky.app/feed/1" },
+      { topic: "bare", link: "/profile/trending.bsky.app/feed/2" },
+    ],
+    suggested: [],
+  }));
+  try {
+    const text = textOf(await client.callTool({ name: "get-trends", arguments: {} }));
+    assert.doesNotMatch(text, /undefined|Invalid Date|NaN/);
+    assert.doesNotMatch(text, /Post Count|Started Trending/);
+    assert.match(text, /Nice Topic/);
+    assert.doesNotMatch(text, /raw-topic/, "displayName is preferred over topic");
+    assert.match(text, /What it is about/);
+    assert.match(text, /bare/);
+    assert.match(text, /https:\/\/bsky\.app\/profile\/trending\.bsky\.app\/feed\/1/);
+  } finally {
+    await close();
+  }
+}
+
+async function testTrendsLegacyFieldsStillShown() {
+  const { client, close } = await harness(() => trendsAgent({
+    topics: [
+      { topic: "t", postCount: 42, startTime: "2026-12-17T10:00:00.000Z", link: "/x" },
+      { topic: "u", postCount: 3, startTime: "not a date", link: "/y" },
+    ],
+  }));
+  try {
+    const text = textOf(await client.callTool({ name: "get-trends", arguments: {} }));
+    assert.match(text, /Post Count: 42/);
+    assert.equal((text.match(/Started Trending/g) ?? []).length, 1, "invalid startTime is omitted");
+    assert.doesNotMatch(text, /Invalid Date/);
+  } finally {
+    await close();
+  }
+}
+
+async function testTrendsEmptyTrendingShowsSuggested() {
+  for (const includeSuggested of [true, false]) {
+    const { client, close } = await harness(() => trendsAgent({
+      topics: [],
+      suggested: [{ topic: "s", displayName: "Suggested One", link: "/s" }],
+    }));
+    try {
+      const text = textOf(await client.callTool({ name: "get-trends", arguments: { includeSuggested } }));
+      assert.match(text, /Suggested One/, `includeSuggested=${includeSuggested}`);
+    } finally {
+      await close();
+    }
+  }
+}
+
 async function main() {
   const cases: Array<[string, () => Promise<void>]> = [
     ["count mode: walking cursors shows every post once (all four tools)", testCountModeWalkSeesEveryPost],
@@ -392,6 +455,9 @@ async function main() {
     ["hours mode: recent repost of an old post", testHoursModeRecentRepostOfOldPost],
     ["get-notifications: walk sees every notification once", testNotificationsWalk],
     ["get-followers: empty page keeps its cursor", testFollowersEmptyPageKeepsCursor],
+    ["get-trends: current API shape prints no undefined fields", testTrendsCurrentShape],
+    ["get-trends: legacy fields shown only when valid", testTrendsLegacyFieldsStillShown],
+    ["get-trends: empty trending list still shows suggested", testTrendsEmptyTrendingShowsSuggested],
   ];
 
   let failed = 0;
