@@ -185,7 +185,7 @@ To use this MCP server, you need to create an app password for your Bluesky acco
 
 - This server stores your session information in memory only and does not share it with the MCP client.
 - The MCP client only has access to the tools, not to your authentication or app password
-- Remote (HTTP) mode falls back to the Bluesky credentials in its environment when a request sends none, so it only accepts requests from this machine: a loopback peer, a loopback `Host` header (against DNS rebinding) and either no `Origin` or a loopback one (against web pages open in your browser). `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS` add exact entries but never let other machines connect. It will not start on a non-loopback `MCP_HOST`; use the OAuth server to serve remotely.
+- Remote (HTTP) mode falls back to the Bluesky credentials in its environment when a request sends none, so it only accepts requests from this machine: a loopback peer, a loopback `Host` header (against DNS rebinding) and either no `Origin` or a loopback one (against web sites open in your browser; pages served from your own machine, such as a dev server, are accepted). `MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS` add exact entries. Don't put it behind a reverse proxy, tunnel or port forward: those connect from loopback, so they can let other machines in. It will not start on a non-loopback `MCP_HOST`; use the OAuth server to serve remotely.
 - Any process on the same machine can still use remote mode as you, so run it only on a machine you trust.
 
 ## License
