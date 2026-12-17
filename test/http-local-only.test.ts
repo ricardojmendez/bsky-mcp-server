@@ -537,6 +537,57 @@ async function testRefusesNonLoopbackBind() {
   }
 }
 
+async function testServerSurvivesSseDisconnect() {
+  // Just enough of a Bluesky service for the login to succeed.
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const jwt = `${encode({ alg: "none" })}.${encode({ sub: "did:plc:fake", exp: 4102444800 })}.sig`;
+  const service = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ accessJwt: jwt, refreshJwt: jwt, handle: "fake.test", did: "did:plc:fake", active: true }));
+  });
+  await new Promise<void>((resolve) => service.listen(0, "127.0.0.1", resolve));
+  const servicePort = (service.address() as net.AddressInfo).port;
+
+  try {
+    await withServer(async (server) => {
+      const exited = new Promise<string>((resolve) => server.child.once("exit", () => resolve("exited")));
+
+      // Connect, wait for the session to be announced, then drop the socket.
+      await new Promise<void>((resolve, reject) => {
+        const req = http.get({ host: "127.0.0.1", port: server.port, path: "/sse" }, (res) => {
+          res.on("error", () => {}); // our own destroy() below
+          res.on("data", (chunk: Buffer) => {
+            if (chunk.toString("utf-8").includes("sessionId=")) {
+              req.destroy();
+              resolve();
+            }
+          });
+          if (res.statusCode !== 200) reject(new Error(`/sse answered ${res.statusCode}`));
+        });
+        req.on("error", reject);
+      });
+
+      const closed = (async () => {
+        while (!server.stderr().includes("Closed SSE session")) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        return "closed";
+      })();
+      const timeout = new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 5000).unref());
+      const outcome = await Promise.race([exited, closed, timeout]);
+      assert.equal(outcome, "closed", `server should close the session and keep running:\n${server.stderr().slice(0, 1500)}`);
+
+      const health = await send(server.port, { method: "GET", path: "/health" });
+      assert.equal(health.status, 200, "server still answers after an SSE client disconnects");
+      assert.equal(server.stderr().split("Closed SSE session").length - 1, 1, "the session is closed once");
+    }, { BLUESKY_SERVICE_URL: `http://127.0.0.1:${servicePort}`, MCP_DEBUG: "true" });
+  } finally {
+    service.closeAllConnections();
+    service.close();
+  }
+}
+
 async function main() {
   const cases: Array<[string, () => Promise<void>]> = [
     ["peer address must be loopback", testLoopbackPeer],
@@ -551,6 +602,7 @@ async function main() {
     ["server honours MCP_ALLOWED_HOSTS/ORIGINS", testAllowListedHostAndOrigin],
     ["server warns about ignored env vars", testIgnoredEnvWarned],
     ["server refuses a non-loopback MCP_HOST", testRefusesNonLoopbackBind],
+    ["server survives an SSE client disconnecting", testServerSurvivesSseDisconnect],
   ];
 
   let failed = 0;

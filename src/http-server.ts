@@ -522,7 +522,10 @@ async function startRemoteServer(): Promise<void> {
         });
 
         transport.onclose = () => {
-          sseSessions.delete(sessionId);
+          // Closing the server closes the transport, which calls this again.
+          if (!sseSessions.delete(sessionId)) {
+            return;
+          }
           void serverModule.server.close();
           debugLog("Closed SSE session", { sessionId });
         };
