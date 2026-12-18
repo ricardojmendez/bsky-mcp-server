@@ -209,6 +209,7 @@ async function testFeedWithAnUnreadableItemStillRenders() {
   const text = result.content[0].text as string;
   assert.equal(result.isError, undefined, text);
   for (const i of [0, 2]) assert.ok(text.includes(`app.bsky.feed.post/p${i}`), text);
+  assert.equal((text.match(/<unrendered_post/g) ?? []).length, 2, "one placeholder per unreadable item");
   assert.match(text, /Next Cursor: next-page/);
 }
 
