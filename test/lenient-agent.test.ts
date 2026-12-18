@@ -46,15 +46,16 @@ function agentReturning(status: number, body: unknown, contentType?: string): At
   return new AtpAgent({ service: "https://pds.invalid", fetch: fetchReturning(status, body, contentType) as any });
 }
 
-async function callTimelineTool(server: McpServer) {
+function callTimelineTool(server: McpServer) {
+  return callTool(server, "get-timeline-posts", { count: 100, type: "posts", maxPages: 1 });
+}
+
+async function callTool(server: McpServer, name: string, args: Record<string, unknown>) {
   const client = new Client({ name: "test-client", version: "0.0.0" });
   const [clientT, serverT] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverT), client.connect(clientT)]);
   try {
-    const { value } = await quietly(() => client.callTool({
-      name: "get-timeline-posts",
-      arguments: { count: 100, type: "posts", maxPages: 1 },
-    }));
+    const { value } = await quietly(() => client.callTool({ name, arguments: args }));
     return value as any;
   } finally {
     await client.close();
@@ -135,6 +136,7 @@ async function testBodiesWithoutTheExpectedOutlineStillThrow() {
     ["a feed that is not a list", { feed: "nope" }],
     ["a null feed", { feed: null }],
     ["a cursor only", { cursor: "c" }],
+    ["a cursor that is not text", { feed: [], cursor: { a: 1 } }],
     ["binary", "<html>captive portal</html>", "application/octet-stream"],
   ];
   for (const [label, body, contentType] of bodies) {
@@ -146,14 +148,68 @@ async function testBodiesWithoutTheExpectedOutlineStillThrow() {
 }
 
 async function testRejectedWriteResponsesStillThrow() {
-  // createRecord must return uri and cid; a write is never waved through.
-  const agent = acceptUnvalidatedResponses(agentReturning(200, { uri: "not-a-uri" }));
+  // Both required fields are there; only their format is wrong.
+  const agent = acceptUnvalidatedResponses(agentReturning(200, { uri: "not-a-uri", cid: "x" }));
   await assert.rejects(
     () => agent.com.atproto.repo.createRecord({
       repo: "did:plc:me", collection: "app.bsky.feed.post", record: { text: "hi" },
     }),
     /invalid response/i,
   );
+}
+
+/** Tools outside the feed renderer read item fields unguarded, so they stay strict. */
+async function testOtherReadsStayStrict() {
+  const notifications = acceptUnvalidatedResponses(
+    agentReturning(200, { notifications: [{ uri: "at://did:plc:a/app.bsky.feed.like/1" }] }));
+  await assert.rejects(
+    () => notifications.app.bsky.notification.listNotifications({ limit: 10 }), /invalid response/i);
+
+  const thread = acceptUnvalidatedResponses(agentReturning(200, { thread: null }));
+  await assert.rejects(
+    () => thread.app.bsky.feed.getPostThread({ uri: "at://did:plc:a/app.bsky.feed.post/1" }),
+    /invalid response/i);
+}
+
+/** A failed notifications page must still keep the pages before it. */
+async function testNotificationsKeepEarlierPagesWhenALaterOneIsInvalid() {
+  const good = (i: number) => ({
+    uri: `at://did:plc:author/app.bsky.feed.like/n${i}`,
+    cid: "bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a",
+    author: { did: "did:plc:author", handle: "author.test" },
+    reason: "like",
+    record: {},
+    isRead: false,
+    indexedAt: new Date(NOW - i * 60_000).toISOString(),
+  });
+  const { author: _dropped, ...noAuthor } = good(3);
+  const fetch = async (input: any, init?: any) => {
+    const cursor = new URL(new Request(input, init).url).searchParams.get("cursor");
+    return fetchReturning(200, cursor
+      ? { notifications: [good(2), noAuthor] }
+      : { notifications: [good(0), good(1)], cursor: "c1" })(input, init);
+  };
+  const agent = acceptUnvalidatedResponses(new AtpAgent({ service: "https://pds.invalid", fetch: fetch as any }));
+  const server = new McpServer({ name: "test", version: "0.0.0" });
+  registerTools(server, () => agent);
+  const result = await callTool(server, "get-notifications", { limit: 100, maxPages: 2 });
+  const text = result.content[0].text as string;
+  assert.equal(result.isError, undefined, text);
+  assert.match(text, /failed to load/);
+  assert.match(text, /Next Cursor: c1/);
+}
+
+/** An item the renderer cannot read becomes a placeholder; its neighbours still show. */
+async function testFeedWithAnUnreadableItemStillRenders() {
+  const agent = acceptUnvalidatedResponses(
+    agentReturning(200, { feed: [post(0), null, {}, post(2)], cursor: "next-page" }));
+  const server = new McpServer({ name: "test", version: "0.0.0" });
+  registerTools(server, () => agent);
+  const result = await callTimelineTool(server);
+  const text = result.content[0].text as string;
+  assert.equal(result.isError, undefined, text);
+  for (const i of [0, 2]) assert.ok(text.includes(`app.bsky.feed.post/p${i}`), text);
+  assert.match(text, /Next Cursor: next-page/);
 }
 
 async function testOAuthSessionAgentIsLenient() {
@@ -207,6 +263,9 @@ async function main() {
     ["HTTP errors still throw", testHttpErrorsStillThrow],
     ["bodies without the expected outline still throw", testBodiesWithoutTheExpectedOutlineStillThrow],
     ["a rejected response to a write still throws", testRejectedWriteResponsesStillThrow],
+    ["notifications and threads stay strict", testOtherReadsStayStrict],
+    ["get-notifications keeps earlier pages when a later one is invalid", testNotificationsKeepEarlierPagesWhenALaterOneIsInvalid],
+    ["a feed with an unreadable item still renders", testFeedWithAnUnreadableItemStillRenders],
     ["the OAuth session agent is lenient", testOAuthSessionAgentIsLenient],
     ["the password-login agent is lenient", testPasswordLoginAgentIsLenient],
     ["get-timeline-posts shows every post on such a page", testTimelineToolShowsEveryPostOnAnInvalidPage],
