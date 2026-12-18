@@ -10,6 +10,7 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { registerResources } from "../resources.js";
 import { registerPrompts } from "../prompts.js";
 import { registerTools } from "../tools.js";
+import { acceptUnvalidatedResponses } from "../lenient-agent.js";
 import type { Storage } from "./storage.js";
 import {
   clientMetadataHandler,
@@ -105,7 +106,7 @@ export function buildApp(config: ServerConfig): Express {
     if (did) {
       try {
         const session = await config.bskyClient.restore(did);
-        agent = new Agent(session);
+        agent = acceptUnvalidatedResponses(new Agent(session));
       } catch (err) {
         // Restore failed — most likely the PDS revoked our refresh token or
         // the session row was wiped. Leave agent null; tools will return the
