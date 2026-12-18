@@ -14,7 +14,7 @@ import {
   McpErrorResponse,
   McpSuccessResponse,
 } from './utils.js';
-import { preprocessPosts, formatPostThread } from "./llm-preprocessor.js";
+import { preprocessPosts, formatPostThread, Detail } from "./llm-preprocessor.js";
 import { resourcesList } from './resources.js';
 import { fetchLinkMetadata, uploadThumbnail } from './link-preview.js';
 
@@ -24,7 +24,18 @@ function formatPaginationInfo(requestedCursor: string | undefined, nextCursor: s
 }
 
 const MAX_PAGE_LIMIT = 100; // XRPC list endpoints reject limit > 100
-const MAX_TOTAL_POSTS = 500; // Safety limit to prevent excessive API calls
+const MAX_TOTAL_POSTS = 500; // Safety limit on the posts one call shows
+
+const detailParam = z.enum(["full", "compact"]).default("full").describe(
+  "Output detail. 'full' (default) is the complete format. 'compact' shows the same posts in the same places with less markup, for reading many posts: " +
+  "engagement as likes/reposts/replies/quotes attributes, no reply_to on a reply nested under its parent, no image or video URLs (alt text is kept), " +
+  "no link-card descriptions, no indentation, and no bsky_url: a post's web link is https://bsky.app/profile/<author_handle>/post/<last segment of its uri>."
+);
+
+const minEngagementParam = z.number().int().min(0).optional().describe(
+  "Optional. Show only posts whose likes + reposts + replies + quotes is at least this; a repost counts the reposted post's engagement, and an item with no readable counts is still shown. " +
+  "Paging is unaffected: hidden posts are skipped, and Next Cursor continues after them. In posts mode count is the number of posts examined, so fewer may be shown."
+);
 
 /**
  * The client (@atproto/xrpc) throws on any failed request (an XRPCError
@@ -64,7 +75,12 @@ type FeedPageFetcher = (limit: number, cursor: string | undefined) =>
   Promise<{ data: { feed: any[]; cursor?: string } }>;
 
 interface FeedPagesResult {
+  /** The posts to show: those examined that passed the engagement filter. */
   posts: any[];
+  /** Posts fetched that count towards the request (in hours mode: inside the window), before the engagement filter. */
+  examined: number;
+  /** The engagement threshold applied, if any. */
+  minEngagement: number | undefined;
   /** The API's cursor after the last page shown; undefined when the API gave none. */
   nextCursor: string | undefined;
   /** Hours mode only: auto-fetching stopped at a page with nothing in the window. */
@@ -89,6 +105,27 @@ function feedItemTime(item: any): number | undefined {
 }
 
 /**
+ * A feed item's engagement: likes + reposts + replies + quotes of its post
+ * (for a repost, the reposted post), with a missing count as 0. Undefined
+ * when there is nothing to judge: no post, or none of the counts at all.
+ */
+function engagementOf(item: any): number | undefined {
+  const post = item?.post;
+  if (!post || typeof post !== 'object') return undefined;
+  const counts = [post.likeCount, post.repostCount, post.replyCount, post.quoteCount]
+    .filter((count): count is number => typeof count === 'number' && Number.isFinite(count));
+  if (counts.length === 0) return undefined;
+  return counts.reduce((sum, count) => sum + count, 0);
+}
+
+/** Whether an item is shown under the threshold; unreadable items always are. */
+function meetsEngagement(item: any, minEngagement: number | undefined): boolean {
+  if (minEngagement === undefined) return true;
+  const engagement = engagementOf(item);
+  return engagement === undefined || engagement >= minEngagement;
+}
+
+/**
  * Fetch feed pages for the post tools so that following the returned cursor
  * never skips a post that was fetched but not shown. Every page fetched is
  * shown whole: count mode asks for at most the posts still wanted, and if
@@ -102,14 +139,20 @@ function feedItemTime(item: any): number | undefined {
  * returned, since later pages may still hold newer posts.
  *
  * A page that fails to load ends the loop with the cursor that retries it.
+ *
+ * `minEngagement` hides posts after their page is fetched, so it changes
+ * neither the pages fetched nor the cursor. The window and the stop above
+ * are judged on every item fetched, and count mode counts posts examined.
+ * The MAX_TOTAL_POSTS cap counts posts kept; maxPages still bounds fetches.
  */
 async function fetchFeedPages(
   fetchPage: FeedPageFetcher,
-  opts: { count: number; type: "posts" | "hours"; cursor: string | undefined; maxPages: number },
+  opts: { count: number; type: "posts" | "hours"; cursor: string | undefined; maxPages: number; minEngagement?: number },
 ): Promise<FeedPagesResult> {
   const useHoursLimit = opts.type === "hours";
   const cutoff = Date.now() - opts.count * 60 * 60 * 1000;
   const posts: any[] = [];
+  let examined = 0;
   let nextCursor = opts.cursor;
   let pagesFetched = 0;
   let stoppedOutsideWindow = false;
@@ -118,7 +161,7 @@ async function fetchFeedPages(
   while (pagesFetched < opts.maxPages && posts.length < MAX_TOTAL_POSTS) {
     const limit = useHoursLimit
       ? MAX_PAGE_LIMIT
-      : Math.min(MAX_PAGE_LIMIT, Math.ceil(opts.count - posts.length));
+      : Math.min(MAX_PAGE_LIMIT, Math.ceil(opts.count - examined));
     const page = await tryFetchPage(() => fetchPage(limit, nextCursor));
     if (!page.ok) {
       failedError = page.error;
@@ -129,24 +172,22 @@ async function fetchFeedPages(
     nextCursor = page.data.cursor;
     pagesFetched++;
 
+    let counted = feed;
     if (useHoursLimit) {
       const times = feed.map(feedItemTime);
-      feed.forEach((item, i) => {
-        const time = times[i];
-        if (time === undefined || time >= cutoff) posts.push(item);
-      });
+      counted = feed.filter((_, i) => times[i] === undefined || times[i]! >= cutoff);
       stoppedOutsideWindow = feed.length > 0 &&
         times.every(time => time !== undefined && time < cutoff);
-      if (stoppedOutsideWindow) break;
-    } else {
-      posts.push(...feed);
     }
+    examined += counted.length;
+    posts.push(...counted.filter(item => meetsEngagement(item, opts.minEngagement)));
+    if (stoppedOutsideWindow) break;
 
     if (!nextCursor) break;
-    if (!useHoursLimit && posts.length >= opts.count) break;
+    if (!useHoursLimit && examined >= opts.count) break;
   }
 
-  return { posts, nextCursor, stoppedOutsideWindow, failedError, pagesFetched };
+  return { posts, examined, minEngagement: opts.minEngagement, nextCursor, stoppedOutsideWindow, failedError, pagesFetched };
 }
 
 /** Shared response for the post tools that use fetchFeedPages. */
@@ -164,6 +205,7 @@ function feedPagesResponse(
     hoursNoun: string;
     hours?: number;
   },
+  detail: Detail = "full",
 ): McpErrorResponse | McpSuccessResponse {
   if (result.failedError !== undefined && result.pagesFetched === 0) {
     return mcpErrorResponse(`Error fetching ${labels.entity} posts: ${result.failedError}`);
@@ -179,10 +221,15 @@ function feedPagesResponse(
     if (result.nextCursor) {
       notes.push(`Stopped paging: the last page fetched had no posts from the last ${labels.hours} hours, and later pages are usually older still.`);
     }
-  } else if (result.nextCursor && result.posts.length > 0) {
+  } else if (result.nextCursor && result.examined > 0) {
     notes.push(labels.more);
   }
   const notesText = notes.map(note => `\n\n${note}`).join("");
+  const filtered = result.minEngagement !== undefined;
+
+  if (result.posts.length === 0 && filtered && result.examined > 0) {
+    return mcpSuccessResponse(`All ${result.examined} posts examined from the ${labels.entity} were below minEngagement=${result.minEngagement}.${notesText}\n\n${paginationText}`);
+  }
 
   if (result.posts.length === 0) {
     const whole = sawWholeList(requestedCursor, result.nextCursor, result.failedError);
@@ -192,8 +239,11 @@ function feedPagesResponse(
     return mcpSuccessResponse(`${empty}${notesText}\n\n${paginationText}`);
   }
 
-  const summaryText = `${formatSummaryText(result.posts.length, labels.entity)}${notesText}\n\n${paginationText}`;
-  return mcpSuccessResponse(`${summaryText}\n\n${preprocessPosts(result.posts)}`);
+  const countText = filtered
+    ? `Showing ${result.posts.length} of ${result.examined} posts examined from the ${labels.entity}; ${result.examined - result.posts.length} below minEngagement=${result.minEngagement}.`
+    : formatSummaryText(result.posts.length, labels.entity);
+  const summaryText = `${countText}${notesText}\n\n${paginationText}`;
+  return mcpSuccessResponse(`${summaryText}\n\n${preprocessPosts(result.posts, { detail })}`);
 }
 
 export type AgentProvider = () => Agent | null;
@@ -229,14 +279,16 @@ export function registerTools(server: McpServer, getAgent: AgentProvider): void 
 
   server.tool(
     "get-timeline-posts",
-    "Fetch your home timeline from Bluesky, which includes posts from all of the people you follow in reverse chronological order. Supports explicit cursor pagination and automatic multi-page fetching.",
+    "Fetch your home timeline from Bluesky, which includes posts from all of the people you follow in reverse chronological order. Supports explicit cursor pagination and automatic multi-page fetching. To read a long stretch (such as a day) of a busy timeline, use detail 'compact' and minEngagement to keep each response small.",
     {
-      count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back."),
+      count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. With minEngagement, posts mode counts posts examined, so fewer may be shown."),
       type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back."),
       cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
-      maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining.")
+      maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining."),
+      detail: detailParam,
+      minEngagement: minEngagementParam,
     },
-    async ({ count, type, cursor: paginationCursor, maxPages }) => {
+    async ({ count, type, cursor: paginationCursor, maxPages, detail, minEngagement }) => {
       const agent = getAgent();
       try {
         if (!agent) {
@@ -245,7 +297,7 @@ export function registerTools(server: McpServer, getAgent: AgentProvider): void 
 
         const result = await fetchFeedPages(
           (limit, cursor) => agent.getTimeline({ limit, cursor }),
-          { count, type, cursor: paginationCursor, maxPages },
+          { count, type, cursor: paginationCursor, maxPages, minEngagement },
         );
 
         return feedPagesResponse(result, paginationCursor, {
@@ -255,7 +307,7 @@ export function registerTools(server: McpServer, getAgent: AgentProvider): void 
           emptyPartial: "No timeline posts on the pages fetched.",
           hoursNoun: "timeline posts",
           hours: type === "hours" ? count : undefined,
-        });
+        }, detail);
 
       } catch (error) {
         return mcpErrorResponse(`Error fetching timeline: ${error instanceof Error ? error.message : String(error)}`);
@@ -508,8 +560,9 @@ ${profile.labels?.length ? `Labels: ${profile.labels.map((l: any) => l.val).join
       query: z.string().describe("Search query. Uses strict AND matching - all terms must match. Supported operators: from:, to:, mentions:, url:, lang:, has:images, has:video, has:link"),
       limit: z.number().min(1).max(100).default(50).describe("Number of results to fetch (1-100)"),
       sort: z.enum(["top", "latest"]).default("top").describe("Sort order for search results - 'top' for most relevant or 'latest' for most recent"),
+      detail: detailParam,
     },
-    async ({ query, limit, sort }) => {
+    async ({ query, limit, sort, detail }) => {
       const agent = getAgent();
       if (!agent) {
         return mcpErrorResponse("Not logged in. Please check your environment variables.");
@@ -536,7 +589,7 @@ ${profile.labels?.length ? `Labels: ${profile.labels.map((l: any) => l.val).join
         }));
 
         // Format the search results using preprocessPosts
-        const formattedPosts = preprocessPosts(feedViewPosts);
+        const formattedPosts = preprocessPosts(feedViewPosts, { detail });
 
         // Add summary information
         const summaryText = formatSummaryText(posts.length, "search results");
@@ -712,8 +765,9 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
       limit: z.number().min(1).max(100).default(50).describe("Maximum number of liked posts to fetch (1-100)."),
       cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
       maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining."),
+      detail: detailParam,
     },
-    async ({ limit, cursor: paginationCursor, maxPages }) => {
+    async ({ limit, cursor: paginationCursor, maxPages, detail }) => {
       const agent = getAgent();
       if (!agent) {
         return mcpErrorResponse("Not logged in. Please check your environment variables.");
@@ -784,7 +838,7 @@ ${feed.indexedAt ? `Indexed At: ${new Date(feed.indexedAt).toLocaleString()}` : 
         }
 
         // Format the likes list using preprocessPosts
-        const formattedLikes = preprocessPosts(allLikes);
+        const formattedLikes = preprocessPosts(allLikes, { detail });
         const hasMoreAvailable = Boolean(nextCursor);
         const paginationText = formatPaginationInfo(paginationCursor, nextCursor);
 
@@ -1160,15 +1214,17 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
 
   server.tool(
     "get-feed-posts",
-    "Fetch posts from a specified feed. Supports explicit cursor pagination and automatic multi-page fetching.",
+    "Fetch posts from a specified feed. Supports explicit cursor pagination and automatic multi-page fetching. Use detail 'compact' and minEngagement to keep responses over many posts small.",
     {
       feed: z.string().describe("The URI of the feed to fetch posts from (e.g., at://did:plc:abcdef/app.bsky.feed.generator/whats-hot)"),
-      count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back."),
+      count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. With minEngagement, posts mode counts posts examined, so fewer may be shown."),
       type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back."),
       cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
-      maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining.")
+      maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining."),
+      detail: detailParam,
+      minEngagement: minEngagementParam,
     },
-    async ({ feed, count, type, cursor: paginationCursor, maxPages }) => {
+    async ({ feed, count, type, cursor: paginationCursor, maxPages, detail, minEngagement }) => {
       const agent = getAgent();
       if (!agent) {
         return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
@@ -1185,7 +1241,7 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
 
         const result = await fetchFeedPages(
           (limit, cursor) => currentAgent.app.bsky.feed.getFeed({ feed, limit, cursor }),
-          { count, type, cursor: paginationCursor, maxPages },
+          { count, type, cursor: paginationCursor, maxPages, minEngagement },
         );
 
         return feedPagesResponse(result, paginationCursor, {
@@ -1195,7 +1251,7 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
           emptyPartial: `No posts on the pages fetched from the feed: ${feed}`,
           hoursNoun: `posts in the feed ${feed}`,
           hours: type === "hours" ? count : undefined,
-        });
+        }, detail);
       } catch (error) {
         return mcpErrorResponse(`Error fetching posts: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -1204,15 +1260,17 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
 
   server.tool(
     "get-list-posts",
-    "Fetch posts from users in a specified list. Supports explicit cursor pagination and automatic multi-page fetching.",
+    "Fetch posts from users in a specified list. Supports explicit cursor pagination and automatic multi-page fetching. Use detail 'compact' and minEngagement to keep responses over many posts small.",
     {
       list: z.string().describe("The URI of the list (e.g., at://did:plc:abcdef/app.bsky.graph.list/listname)"),
-      count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back."),
+      count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. With minEngagement, posts mode counts posts examined, so fewer may be shown."),
       type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back."),
       cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
-      maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining.")
+      maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining."),
+      detail: detailParam,
+      minEngagement: minEngagementParam,
     },
-    async ({ list, count, type, cursor: paginationCursor, maxPages }) => {
+    async ({ list, count, type, cursor: paginationCursor, maxPages, detail, minEngagement }) => {
       const agent = getAgent();
       if (!agent) {
         return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
@@ -1229,7 +1287,7 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
 
         const result = await fetchFeedPages(
           (limit, cursor) => currentAgent.app.bsky.feed.getListFeed({ list, limit, cursor }),
-          { count, type, cursor: paginationCursor, maxPages },
+          { count, type, cursor: paginationCursor, maxPages, minEngagement },
         );
 
         return feedPagesResponse(result, paginationCursor, {
@@ -1239,7 +1297,7 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
           emptyPartial: "No posts on the pages fetched from the list.",
           hoursNoun: "posts in the list",
           hours: type === "hours" ? count : undefined,
-        });
+        }, detail);
       } catch (error) {
         return mcpErrorResponse(`Error fetching list posts: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -1248,10 +1306,10 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
 
   server.tool(
     "get-user-posts",
-    "Fetch posts from a specific user. Supports explicit cursor pagination and automatic multi-page fetching.",
+    "Fetch posts from a specific user. Supports explicit cursor pagination and automatic multi-page fetching. Use detail 'compact' and minEngagement to keep responses over many posts small.",
     {
       user: z.string().describe("The handle or DID of the user (e.g., alice.bsky.social)"),
-      count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back."),
+      count: z.number().min(1).max(500).describe("Number of posts to fetch or hours to look back. With minEngagement, posts mode counts posts examined, so fewer may be shown."),
       type: z.enum(["posts", "hours"]).describe("Whether count represents number of posts or hours to look back."),
       cursor: z.string().optional().describe("Optional pagination cursor to start from a specific page. For page N+1, pass the prior response's 'Next Cursor'."),
       maxPages: z.number().min(1).max(20).default(5).describe("Maximum number of pages to fetch in this call. Set to 1 for strict page-by-page traversal with cursor chaining."),
@@ -1261,9 +1319,11 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
         "posts_and_author_threads",
         "posts_with_media",
         "posts_with_video"
-      ]).default("posts_with_replies").describe("Filter posts by type. Default includes replies. Options: posts_with_replies (all posts including replies), posts_no_replies (exclude replies), posts_and_author_threads (posts and self-reply threads), posts_with_media (only posts with media), posts_with_video (only posts with video)")
+      ]).default("posts_with_replies").describe("Filter posts by type. Default includes replies. Options: posts_with_replies (all posts including replies), posts_no_replies (exclude replies), posts_and_author_threads (posts and self-reply threads), posts_with_media (only posts with media), posts_with_video (only posts with video)"),
+      detail: detailParam,
+      minEngagement: minEngagementParam,
     },
-    async ({ user, count, type, cursor: paginationCursor, maxPages, filter }) => {
+    async ({ user, count, type, cursor: paginationCursor, maxPages, filter, detail, minEngagement }) => {
       const agent = getAgent();
       if (!agent) {
         return mcpErrorResponse("Not connected to Bluesky. Check your environment variables.");
@@ -1286,7 +1346,7 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
               cursor,
               filter,
             }),
-            { count, type, cursor: paginationCursor, maxPages },
+            { count, type, cursor: paginationCursor, maxPages, minEngagement },
           );
 
           return feedPagesResponse(result, paginationCursor, {
@@ -1296,7 +1356,7 @@ ${feed.purpose ? `Purpose: ${feed.purpose}` : ''}`;
             emptyPartial: `No posts from @${user} on the pages fetched.`,
             hoursNoun: `posts by @${user}`,
             hours: type === "hours" ? count : undefined,
-          });
+          }, detail);
         } catch (profileError) {
           return mcpErrorResponse(`Error retrieving user profile: ${profileError instanceof Error ? profileError.message : String(profileError)}`);
         }

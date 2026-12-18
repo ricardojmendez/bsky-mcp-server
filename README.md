@@ -62,6 +62,13 @@ Example flow for page-by-page traversal with an MCP client:
 3. Call `get-user-posts` again with `cursor: <Next Cursor>` and `maxPages: 1`.
 4. Repeat while `Has More` is `true`.
 
+### Reading many posts: `detail` and `minEngagement`
+
+A busy home timeline can hold thousands of posts a day. Two optional parameters keep a long read small; leaving both out gives the same output as before.
+
+- `detail` (`"full"` or `"compact"`, default `"full"`), on `get-timeline-posts`, `get-feed-posts`, `get-list-posts`, `get-user-posts`, `get-liked-posts` and `search-posts`: `"compact"` renders the same posts with much less markup (no `bsky_url`, engagement as attributes, no media URLs, no indentation). See the Compact Format section of [POST_FORMAT_SPEC.md](POST_FORMAT_SPEC.md).
+- `minEngagement` (integer, 0 or more), on `get-timeline-posts`, `get-feed-posts`, `get-list-posts` and `get-user-posts`: shows only posts whose likes + reposts + replies + quotes is at least this; a repost counts the reposted post's engagement. Items without readable counts are still shown. Posts are hidden after their page is fetched, so paging and `Next Cursor` behave exactly as without the filter, and hours mode still decides when to stop on every post fetched. In posts mode `count` is the number of posts examined, so fewer may be shown. The summary says how many were examined and how many were hidden, for example `Showing 37 of 412 posts examined from the timeline; 375 below minEngagement=5.`
+
 Tips:
 - You can ask for post from search, timelines, lists, feeds, or profiles by time range. For example: Summarize posts from my timeline for the last three days" or "Find me the most interesting article people have been talking about this week"
 - Get weird: "What the funniest/most unhinged/weirdest/goofiest post you've seen on my timeline in the last 24 hours?"
