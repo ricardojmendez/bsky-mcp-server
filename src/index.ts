@@ -8,6 +8,7 @@ import * as dotenv from "dotenv";
 import { registerResources } from './resources.js';
 import { registerPrompts } from './prompts.js';
 import { registerTools } from './tools.js';
+import { acceptUnvalidatedResponses } from './lenient-agent.js';
 export { mcpLog, mcpErrorResponse, mcpSuccessResponse } from './utils.js';
 
 // Load environment variables
@@ -115,7 +116,7 @@ export async function initializeBlueskyConnection(overrides?: Partial<BlueskyCre
       service: credentials.service,
     });
 
-    const nextAgent = new AtpAgent({ service: credentials.service });
+    const nextAgent = acceptUnvalidatedResponses(new AtpAgent({ service: credentials.service }));
     const result = await nextAgent.login({ identifier: credentials.identifier, password: credentials.password });
 
     if (result.success) {

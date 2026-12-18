@@ -10,6 +10,7 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { registerResources } from "../resources.js";
 import { registerPrompts } from "../prompts.js";
 import { registerTools } from "../tools.js";
+import { acceptUnvalidatedResponses } from "../lenient-agent.js";
 import type { Storage } from "./storage.js";
 import {
   clientMetadataHandler,
@@ -36,6 +37,11 @@ export interface ServerConfig {
  * Build the Express app. Separated from listen() so tests can drive it
  * via supertest or an inline http.Server.
  */
+/** The Bluesky agent every OAuth-authenticated MCP request uses. */
+export function createSessionAgent(session: ConstructorParameters<typeof Agent>[0]): Agent {
+  return acceptUnvalidatedResponses(new Agent(session));
+}
+
 export function buildApp(config: ServerConfig): Express {
   const providerConfig = config.providerConfig ?? DEFAULT_PROVIDER_CONFIG;
   const provider = new BlueskyFederatedProvider(config.storage, config.bskyClient, providerConfig);
@@ -105,7 +111,7 @@ export function buildApp(config: ServerConfig): Express {
     if (did) {
       try {
         const session = await config.bskyClient.restore(did);
-        agent = new Agent(session);
+        agent = createSessionAgent(session);
       } catch (err) {
         // Restore failed — most likely the PDS revoked our refresh token or
         // the session row was wiped. Leave agent null; tools will return the
