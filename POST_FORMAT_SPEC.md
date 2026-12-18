@@ -273,6 +273,42 @@ Post data is untrusted: display names, handles, record URIs and dates, post text
 - Text content (post bodies, quoted post bodies, embed lines such as image descriptions, link titles, descriptions and URLs) is escaped with `&amp;`, `&lt;` and `&gt;` only, so it can never open or close an element. Quotes are left as they are. The markdown autolink brackets around links in post bodies (`<https://...>`) are added by the formatter and are not escaped; the link inside them is.
 - Every value is escaped exactly once.
 
+## Compact Format
+
+The feed tools (`get-timeline-posts`, `get-feed-posts`, `get-list-posts`, `get-user-posts`, `get-liked-posts`, `search-posts`) take `detail: "compact"` for reading many posts at once. The default, `detail: "full"`, is the format described above, unchanged.
+
+Compact output shows the same items in the same places: the same nesting of replies, the same `<repost>` entries, placeholders for items that cannot be rendered, and the same `type`, `uri`, `author_name`, `author_handle`, `posted_at`, `reposted_at`, `parent_shown`, text content, quoted post, and link-card title and URL. It differs as follows:
+- No `bsky_url` attribute anywhere. A post's web link is `https://bsky.app/profile/<author_handle>/post/<last segment of its uri>`.
+- Engagement is given as attributes on the `<post>` or `<quoted_post>` element instead of an `Engagement:` line: `likes`, `reposts` and `replies` always, and `quotes` only when it is not zero. A count the server did not send is written as `0`.
+- `reply_to` is left out on a reply nested in its parent's `<replies>`, where the enclosing post is the parent. A reply shown anywhere else keeps it, together with `parent_shown="false"` when its parent is not in the output.
+- Image and video embeds keep their type and alt text but not their media URLs: the element's text is the alt text, empty when there is none. Link cards keep their title and URL but not their description.
+- The markup adds no indentation and no blank lines. Each element starts on its own line, and `<content>` starts its text on the same line. Post text, alt text and titles are kept as written, so line breaks inside them remain.
+
+The escaping rules above apply unchanged.
+
+```xml
+<posts>
+<post type="standalone" uri="at://did:plc:abc/app.bsky.feed.post/3lm1" author_name="Alice" author_handle="alice.bsky.social" posted_at="2026-12-17 12:01:00" likes="12" reposts="3" replies="1">
+<content>Photos from today</content>
+<embed type="image">A street at dusk</embed>
+<replies>
+<post type="reply" uri="at://did:plc:def/app.bsky.feed.post/3lm2" author_name="Bob" author_handle="bob.bsky.social" posted_at="2026-12-17 12:30:00" likes="2" reposts="0" replies="0">
+<content>Lovely light.</content>
+</post>
+</replies>
+</post>
+<repost author_name="Carol" author_handle="carol.bsky.social" reposted_at="2026-12-17 13:00:00">
+<post type="reply" uri="at://did:plc:ghi/app.bsky.feed.post/3lm3" author_name="Dave" author_handle="dave.bsky.social" posted_at="2026-12-17 12:45:00" reply_to="at://did:plc:jkl/app.bsky.feed.post/3lm0" parent_shown="false" likes="40" reposts="9" replies="5" quotes="2">
+<content>A reply whose parent is not on the page.</content>
+<embed type="link">
+Title: "A headline"
+URL: https://example.com/article
+</embed>
+</post>
+</repost>
+</posts>
+```
+
 ## Implementation Notes
 
 1. The format separates structure (using XML) from content (using content tags)
