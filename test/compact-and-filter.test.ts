@@ -764,6 +764,7 @@ async function testCountAcrossPagesCountsExamined() {
     const shown = items.slice(0, 150).filter(it => passes(it, 10)).length;
     assert.ok(shown > 0 && shown < 150);
     assert.match(text, new RegExp(`Showing ${shown} of 150 posts examined`));
+    assert.doesNotMatch(text, /failed to load/, "no further page is asked for once 150 are examined");
     assert.equal(nextCursorOf(text), "150");
   } finally {
     await close();
