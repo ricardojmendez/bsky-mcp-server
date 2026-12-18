@@ -277,12 +277,12 @@ Post data is untrusted: display names, handles, record URIs and dates, post text
 
 The feed tools (`get-timeline-posts`, `get-feed-posts`, `get-list-posts`, `get-user-posts`, `get-liked-posts`, `search-posts`) take `detail: "compact"` for reading many posts at once. The default, `detail: "full"`, is the format described above, unchanged.
 
-Compact output shows the same items in the same places: the same nesting of replies, the same `<repost>` entries, the same placeholders for items that cannot be rendered, and the same `type`, `uri`, `author_name`, `author_handle`, `posted_at`, `reposted_at`, `parent_shown`, text content, quoted post, and link-card title and URL. It differs as follows:
+Compact output shows the same items in the same places: the same nesting of replies, the same `<repost>` entries, placeholders for items that cannot be rendered, and the same `type`, `uri`, `author_name`, `author_handle`, `posted_at`, `reposted_at`, `parent_shown`, text content, quoted post, and link-card title and URL. It differs as follows:
 - No `bsky_url` attribute anywhere. A post's web link is `https://bsky.app/profile/<author_handle>/post/<last segment of its uri>`.
 - Engagement is given as attributes on the `<post>` or `<quoted_post>` element instead of an `Engagement:` line: `likes`, `reposts` and `replies` always, and `quotes` only when it is not zero. A count the server did not send is written as `0`.
 - `reply_to` is left out on a reply nested in its parent's `<replies>`, where the enclosing post is the parent. A reply shown anywhere else keeps it, together with `parent_shown="false"` when its parent is not in the output.
 - Image and video embeds keep their type and alt text but not their media URLs: the element's text is the alt text, empty when there is none. Link cards keep their title and URL but not their description.
-- No indentation and no blank lines. Each element starts on its own line, and `<content>` holds its text on the same line.
+- The markup adds no indentation and no blank lines. Each element starts on its own line, and `<content>` starts its text on the same line. Post text, alt text and titles are kept as written, so line breaks inside them remain.
 
 The escaping rules above apply unchanged.
 
